@@ -29,7 +29,19 @@ STALE_TOKEN_ERRCODE = -14
 # WECHAT_BRIDGE_ACK=0; throttle via WECHAT_BRIDGE_ACK_INTERVAL (seconds).
 ACK_ENABLED = os.environ.get("WECHAT_BRIDGE_ACK", "1").lower() not in ("0", "false", "off", "no")
 ACK_INTERVAL = float(os.environ.get("WECHAT_BRIDGE_ACK_INTERVAL", "60"))
-ACK_TEXT = os.environ.get("WECHAT_BRIDGE_ACK_TEXT", "收到啦，正在想…")
+# Rotate ack wording (user request 2026-12-11: don't repeat the same
+# phrase every time); WECHAT_BRIDGE_ACK_TEXT still forces a single text.
+ACK_TEXTS = [
+    "收到啦，正在想…",
+    "嗯，我看到了，稍等一下下～",
+    "好嘞，让我想想怎么回你…",
+    "来啦来啦，马上就好～",
+    "知道啦，我整理一下就回你。",
+    "嗯嗯，正在琢磨呢，等我一下～",
+    "收到收到，我想想哦…",
+    "好，我在想了，稍等片刻～",
+]
+ACK_TEXT = os.environ.get("WECHAT_BRIDGE_ACK_TEXT")
 # Quick replies: simple greetings/acks answered instantly by the bridge
 # (user-approved 2026-12-11); everything else wakes Muse herself.
 # Disable with WECHAT_BRIDGE_QUICK=0.
@@ -171,10 +183,16 @@ def maybe_ack(acct, entry, st):
     if now - float(st.get("last_ack_at") or 0) < ACK_INTERVAL:
         return False
     st["last_ack_at"] = now  # claim slot before threading to enforce throttle
+    if ACK_TEXT:
+        ack_text = ACK_TEXT
+    else:
+        choices = [t for t in ACK_TEXTS if t != st.get("last_ack_text")] or ACK_TEXTS
+        ack_text = random.choice(choices)
+        st["last_ack_text"] = ack_text
     def _send():
         try:
             resp = send_text(acct, entry["from_user_id"],
-                             entry.get("context_token", ""), ACK_TEXT, timeout=5)
+                             entry.get("context_token", ""), ack_text, timeout=5)
             if resp.get("ret") in (None, 0):
                 log(f"ack sent for id={entry['id']}")
             else:
