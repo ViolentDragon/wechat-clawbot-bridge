@@ -1,0 +1,21 @@
+[Unit]
+Description=WeChat ClawBot to Muse bridge (iLink long-poll)
+After=network-online.target
+
+[Service]
+Type=simple
+# Adjust HOME and paths to your Muse environment.
+Environment=HOME=/home/your-user
+# If direct access to ilinkai.weixin.qq.com is blocked in your
+# environment, set your egress proxy here:
+#Environment=https_proxy=http://your-proxy:3128
+#Environment=http_proxy=http://your-proxy:3128
+WorkingDirectory=/home/your-user/workspace/wechat-bridge
+ExecStart=/usr/bin/python3 /home/your-user/workspace/wechat-bridge/bridge.py serve
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=20
+KillMode=control-group
+
+[Install]
+WantedBy=default.target

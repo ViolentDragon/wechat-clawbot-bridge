@@ -1,3 +1,46 @@
 # wechat-clawbot-bridge
 
-把 Muse 本人接入个人微信官方 ClawBot 的桥接技能，完整说明见仓库文件。
+
+## 这个技能的作用
+
+把 **Muse 本人**接入个人微信的官方 **ClawBot** 插件，让用户直接在微信聊天窗口里和 Muse 对话、给 Muse 下任务，Muse 用自己的工具执行后把结果回复到微信。
+
+关键点：**不接任何第三方大模型**（不用 DeepSeek、通义千问等 API），微信里回复的就是 Muse 本人，用 Muse 自己的额度。OpenClaw 只用来完成首次扫码绑定，绑定后网关停掉，桥接程序是唯一消息消费者。
+
+## 原理
+
+```
+微信 ClawBot → 腾讯官方 iLink 协议长轮询 (bridge.py serve) → queue.jsonl
+→ hook 5 秒轮询唤醒 Muse → Muse 本人处理 → bridge.py send 回微信
+```
+
+- 只走腾讯官方 ClawBot / iLink 通道，不用微信 Hook、非官方登录等规避风控的方法
+- 协议实现依据腾讯官方插件 `@tencent-weixin/openclaw-weixin` 源码
+- 只接收绑定用户本人的消息，忽略机器人回声，按 message_id 去重
+- 凭证只从插件已保存的账号文件读取，永不打印或记录
+
+## 回复速度
+
+- 消息入队立刻发「收到啦，正在想…」（约 1 秒，60 秒节流）
+- 简单招呼（你好/哈喽/在吗/哈哈哈/谢谢/好的/晚安/拜拜/测试）由桥接脚本秒回
+- 其他消息 Muse 本人回复，实测约 8–12 秒（唤醒回合的固有开销）
+
+## 仓库结构
+
+| 文件 | 作用 |
+| --- | --- |
+| `SKILL.md` | Muse 技能说明：从零搭建步骤、协议要点、故障排查、红线 |
+| `scripts/bridge.py` | 桥接程序（Python 标准库）：`serve` 长轮询收消息 / `send` 回复 / `status` 查状态 |
+| `scripts/hook-wechat-bridge.sh` | Muse hook 脚本：有新微信消息时唤醒 Muse |
+| `scripts/wechat-bridge.service` | systemd 服务模板（路径和代理按自己环境改） |
+| `scripts/start.sh` | 启动/重启脚本（含 systemd 丢失时的 nohup 兜底） |
+
+## 使用
+
+把 `SKILL.md` 作为 Muse 自定义技能安装，然后让 Muse 按技能里的步骤搭建：确认微信有 ClawBot 插件 → 装 OpenClaw + 腾讯插件 → 扫码绑定 → 停网关 → 部署桥接 → 建 hook → 微信发「测试」验收。
+
+## 注意
+
+- ClawBot 插件处于灰度阶段，微信里没有先升级微信
+- Bot token 过期（errcode -14）需重新扫码绑定
+- 扫码绑定、解除关联只能用户本人在微信里操作
