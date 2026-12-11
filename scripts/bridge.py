@@ -171,7 +171,15 @@ def send_text(acct, to_user_id, context_token, text, timeout=15):
         "item_list": [{"type": 1, "text_item": {"text": text}}],
         "context_token": context_token or None,
     }}
-    return api_post(acct, "ilink/bot/sendmessage", body, timeout=timeout)
+    # Retry transient connection drops (RemoteDisconnected seen
+    # repeatedly 2026-12-11/12) so a story does not stop half-sent.
+    last = None
+    for attempt in range(4):
+        try:
+            return api_post(acct, "ilink/bot/sendmessage", body, timeout=timeout)
+        except Exception as e:
+            last = e; time.sleep(2 + attempt * 2)
+    raise last
 
 def maybe_ack(acct, entry, st):
     """Fire-and-forget instant ack; never blocks queueing or marks processed.
@@ -355,21 +363,29 @@ def send(mid, text):
     print(f"sent reply for id={mid} server_message_id={resp.get('message_id','')}")
     return 0
 
-def push(text):
+def push(text, with_context=False):
     """Proactive message to the bound user.
 
-    Send WITHOUT context_token: reusing one inbound context_token for
-    many proactive messages exhausts its quota (~9 sends, then
-    ret=-2 prepare failed, verified 2026-12-11). The official plugin
-    also allows sending without context. Replies to a specific
-    inbound message (send) still carry that message's token.
+    Send WITHOUT context_token by default: reusing one inbound
+    context_token for many proactive messages exhausts its quota
+    (~9 sends, then ret=-2 prepare failed, verified 2026-12-11).
+    The official plugin also allows sending without context.
+    Replies to a specific inbound message (send) still carry that
+    message's token.
+
+    with_context=True is a one-shot fallback for when a token-less
+    push hits ret=-2 after ~9 successes (still happening hourly on
+    2026-12-11 even without the token): retry that single message
+    carrying the latest inbound context_token, which may draw on a
+    separate quota. Never use it for a whole batch.
     """
     acct = load_account()
     entries = [e for e in queue_entries() if e.get("from_user_id")]
     if not entries:
         print("no queue entry to identify the bound user"); return 1
     entry = entries[-1]
-    resp = send_text(acct, entry["from_user_id"], "", text, timeout=15)
+    token = entry.get("context_token", "") if with_context else ""
+    resp = send_text(acct, entry["from_user_id"], token, text, timeout=15)
     if resp.get("ret") not in (None, 0):
         print(f"push failed ret={resp.get('ret')} errmsg={resp.get('errmsg','')}"); return 1
     print(f"pushed server_message_id={resp.get('message_id','')}")
@@ -396,10 +412,12 @@ if __name__ == "__main__":
     sub.add_parser("serve"); sub.add_parser("status")
     p = sub.add_parser("send"); p.add_argument("--id", required=True); p.add_argument("--text")
     p = sub.add_parser("push"); p.add_argument("--text")
+    p.add_argument("--with-context", action="store_true",
+                   help="one-shot fallback: carry latest inbound context_token")
     a = ap.parse_args()
     os.makedirs(BRIDGE_DIR, exist_ok=True)
     if a.cmd == "serve": sys.exit(serve())
     if a.cmd == "status": sys.exit(status())
     text = a.text if a.text is not None else sys.stdin.read()
-    if a.cmd == "push": sys.exit(push(text))
+    if a.cmd == "push": sys.exit(push(text, with_context=a.with_context))
     sys.exit(send(a.id, text))
