@@ -60,3 +60,8 @@
 - 消息先入队再推进 `get_updates_buf` 游标，崩溃重放不丢消息。
 - systemd 单元改为 `Type=notify` + `WatchdogSec=120` + `Restart=always`，桥接每轮轮询报平安，卡死自动重启。
 - hook 对超过 2 分钟未回复的消息自动重新唤醒补回，避免漏回。
+
+## 连续对话（2026-12-11）
+
+- 默认关闭即时确认（`WECHAT_BRIDGE_ACK=0`）和快捷回复（`WECHAT_BRIDGE_QUICK=0`）：三套回复叠加会重复、不连贯。只保留 Muse 本人回复。
+- hook 唤醒时先读 queue.jsonl 最近约 10 条上下文，接着对话回复，不重复已说过的话；多条未处理消息合并成一条连贯回复。

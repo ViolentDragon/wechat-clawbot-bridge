@@ -8,6 +8,8 @@ Type=notify
 NotifyAccess=main
 WatchdogSec=120
 # Adjust HOME and paths to your Muse environment.
+Environment=WECHAT_BRIDGE_ACK=0
+Environment=WECHAT_BRIDGE_QUICK=0
 Environment=HOME=/home/your-user
 # If direct access to ilinkai.weixin.qq.com is blocked in your
 # environment, set your egress proxy here:
