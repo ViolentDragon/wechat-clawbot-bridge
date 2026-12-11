@@ -52,3 +52,11 @@
 - `scripts/watchdog.sh`：检查桥接是否存活；正常时静默退出，断了就从副本恢复 systemd 单元并 `enable --now` 拉起；日志出现 `errcode -14`（令牌过期）时不反复重启，提示用户重新扫码绑定。
 - 建议每 **1 分钟**跑一次（Muse 定时任务或 cron 均可），断线最多约一分钟自动恢复。
 - 即时确认语改为 8 句同义轮换、不连着重复同一句（`WECHAT_BRIDGE_ACK_TEXT` 仍可强制固定一句）。
+
+## 可靠性修复（2026-12-11）
+
+- 主动推送（`bridge.py push`）不再带 `context_token`：复用同一入站凭证约 9 次后会返回 `ret=-2 prepare failed` 被限流；不带凭证可连续发送。回复具体消息（`send`）仍带该消息的凭证。
+- 长轮询按服务器下发的 `longpolling_timeout_ms` 节奏（官方插件一致），客户端超时视为正常空轮询。
+- 消息先入队再推进 `get_updates_buf` 游标，崩溃重放不丢消息。
+- systemd 单元改为 `Type=notify` + `WatchdogSec=120` + `Restart=always`，桥接每轮轮询报平安，卡死自动重启。
+- hook 对超过 2 分钟未回复的消息自动重新唤醒补回，避免漏回。

@@ -12,7 +12,7 @@ X-WECHAT-UIN: base64(decimal random uint32), iLink-App-Id: bot,
 iLink-App-ClientVersion: (major<<16)|(minor<<8)|patch of plugin version.
 Credentials are read from the plugin's saved account file; never printed.
 """
-import argparse, base64, json, os, random, re, signal, sys, threading, time, urllib.request, urllib.error, uuid
+import argparse, base64, json, os, random, re, signal, socket, sys, threading, time, urllib.request, urllib.error, uuid
 from datetime import datetime, timezone
 
 HOME = os.environ.get("BRIDGE_HOME") or os.path.expanduser("~")
@@ -202,6 +202,17 @@ def maybe_ack(acct, entry, st):
     threading.Thread(target=_send, daemon=True).start()
     return True
 
+def sd_notify(msg):
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        s.sendto(msg.encode(), "\0" + addr[1:] if addr.startswith("@") else addr)
+        s.close()
+    except OSError:
+        pass
+
 def serve():
     acct = load_account()
     st = load_state()
@@ -230,13 +241,23 @@ def serve():
     except Exception as e:
         log(f"notifystart failed: {type(e).__name__}")
 
+    sd_notify("READY=1")
     failures = 0
+    # Follow the official plugin: server-directed long-poll timeout
+    # (resp.longpolling_timeout_ms), default 35s. Client-side timeout
+    # is a normal empty poll, not a failure.
+    next_timeout = 35
     log(f"serve started account={acct['account_id']}")
     while not stopping["flag"]:
+        poll_started = time.time()
         try:
             resp = api_post(acct, "ilink/bot/getupdates",
-                            {"get_updates_buf": st.get("get_updates_buf", "")}, timeout=45)
+                            {"get_updates_buf": st.get("get_updates_buf", "")},
+                            timeout=next_timeout + 10)
         except Exception as e:
+            if "timed out" in str(e).lower() or type(e).__name__ in ("TimeoutError", "timeout"):
+                st["status"] = "polling"; st["last_poll_ok"] = now_iso(); save_state(st)
+                continue
             failures += 1
             log(f"getupdates error ({failures}): {type(e).__name__}: {e}")
             st["status"] = "error"; st["last_error"] = f"{type(e).__name__}"; save_state(st)
@@ -255,8 +276,11 @@ def serve():
             if failures >= 3: failures = 0
             continue
         failures = 0
-        if resp.get("get_updates_buf"):
-            st["get_updates_buf"] = resp["get_updates_buf"]
+        if resp.get("longpolling_timeout_ms"):
+            next_timeout = max(5, int(resp["longpolling_timeout_ms"]) / 1000)
+        msgs = resp.get("msgs") or []
+        sd_notify("WATCHDOG=1")
+        log(f"poll ok msgs={len(msgs)} took={time.time()-poll_started:.1f}s next_timeout={next_timeout:.0f}s")
         st["status"] = "polling"; st["last_poll_ok"] = now_iso()
         seen = set(st["seen_ids"])
         for msg in resp.get("msgs") or []:
@@ -300,6 +324,10 @@ def serve():
                     maybe_ack(acct, entry, st)
                 except Exception as e:
                     log(f"ack skipped: {type(e).__name__}")
+        # Advance cursor only after messages are safely queued, so a
+        # crash mid-batch replays instead of silently dropping them.
+        if resp.get("get_updates_buf"):
+            st["get_updates_buf"] = resp["get_updates_buf"]
         st["seen_ids"] = list(seen)[-500:]
         save_state(st)
     try:
@@ -327,6 +355,26 @@ def send(mid, text):
     print(f"sent reply for id={mid} server_message_id={resp.get('message_id','')}")
     return 0
 
+def push(text):
+    """Proactive message to the bound user.
+
+    Send WITHOUT context_token: reusing one inbound context_token for
+    many proactive messages exhausts its quota (~9 sends, then
+    ret=-2 prepare failed, verified 2026-12-11). The official plugin
+    also allows sending without context. Replies to a specific
+    inbound message (send) still carry that message's token.
+    """
+    acct = load_account()
+    entries = [e for e in queue_entries() if e.get("from_user_id")]
+    if not entries:
+        print("no queue entry to identify the bound user"); return 1
+    entry = entries[-1]
+    resp = send_text(acct, entry["from_user_id"], "", text, timeout=15)
+    if resp.get("ret") not in (None, 0):
+        print(f"push failed ret={resp.get('ret')} errmsg={resp.get('errmsg','')}"); return 1
+    print(f"pushed server_message_id={resp.get('message_id','')}")
+    return 0
+
 def status():
     acct = load_account(); st = load_state(); entries = queue_entries()
     pid = ""
@@ -347,9 +395,11 @@ if __name__ == "__main__":
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("serve"); sub.add_parser("status")
     p = sub.add_parser("send"); p.add_argument("--id", required=True); p.add_argument("--text")
+    p = sub.add_parser("push"); p.add_argument("--text")
     a = ap.parse_args()
     os.makedirs(BRIDGE_DIR, exist_ok=True)
     if a.cmd == "serve": sys.exit(serve())
     if a.cmd == "status": sys.exit(status())
     text = a.text if a.text is not None else sys.stdin.read()
+    if a.cmd == "push": sys.exit(push(text))
     sys.exit(send(a.id, text))

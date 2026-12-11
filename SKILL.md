@@ -73,3 +73,11 @@ description: 把 Muse 本人接入个人微信官方 ClawBot 插件：用腾讯�
 环境重启/更换后桥接可能掉线且 systemd 单元丢失。必须配守护：
 每 1 分钟运行 `scripts/watchdog.sh`（Muse 定时任务或 cron）：桥接存活则静默；不在则从 `~/workspace/wechat-bridge/wechat-bridge.service` 副本恢复单元、`systemctl daemon-reload`、`enable --now` 拉起并确认 polling；日志 `errcode -14` 时停止重启，请用户重新扫码绑定。恢复成功后简短告知用户，正常时不打扰。
 即时确认语为多句轮换、不连着重复（`WECHAT_BRIDGE_ACK_TEXT` 可固定一句）。
+
+## 可靠性修复（2026-12-11）
+
+- 主动推送（`bridge.py push`）不再带 `context_token`：复用同一入站凭证约 9 次后会返回 `ret=-2 prepare failed` 被限流；不带凭证可连续发送。回复具体消息（`send`）仍带该消息的凭证。
+- 长轮询按服务器下发的 `longpolling_timeout_ms` 节奏（官方插件一致），客户端超时视为正常空轮询。
+- 消息先入队再推进 `get_updates_buf` 游标，崩溃重放不丢消息。
+- systemd 单元改为 `Type=notify` + `WatchdogSec=120` + `Restart=always`，桥接每轮轮询报平安，卡死自动重启。
+- hook 对超过 2 分钟未回复的消息自动重新唤醒补回，避免漏回。
