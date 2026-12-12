@@ -47,6 +47,17 @@ description: 把 Muse 本人接入个人微信官方 ClawBot 插件：用腾讯�
 - 只接收绑定用户本人（`from_user_id == userId`）消息，忽略机器人回声（message_type=2），按 message_id 去重
 - `errcode -14` = token 过期，退出并请用户重新扫码绑定
 
+## 媒体 / 正在输入 / 长消息（2026-12-12 合并）
+
+用户选定：保留本桥接（Muse 本人回复，不接第三方模型），把 Mango123-oss/WeChat-bridge（MIT）的三样功能合并进来，在 Muse 自己的环境执行：
+
+- **收媒体**：入站图片/文件/视频自动从微信 CDN 下载、AES-128-ECB 解密（openssl 实现，无新依赖；aes_key 四种格式全解析，`image_item.aeskey` 优先，视频走 encrypt_query_param）落盘 `~/workspace/wechat-bridge/media/YYYYMMDD/`（0600），queue entry 带 `media_paths`，hook payload 透传，worker 先读文件再按内容回复。下载失败保留占位文本，不丢消息；原始消息和媒体密钥不落盘不进日志。
+- **发媒体**：`bridge.py send-media --id <id> --file <abs-path> --text '<配文>'` 回复图片/视频/文件（配文先发，≤100MB）；`push-media --file ... [--with-context]` 主动发。上传 media_type：图片1/视频2/文件3/语音4；item type：图片2/文件4/视频5。
+- **正在输入**：消息入队立刻 `getconfig` 取 typing_ticket + `sendtyping` status=1，未回复期间每约 12 秒续（5 分钟封顶），回复发送后 status=2 停止。`WECHAT_BRIDGE_TYPING=0` 禁用。失败不阻塞队列和正式回复。
+- **长消息分片**：`send_text` 对 >2000 字按段落自动分片，片间约 1.5 秒；任一片被拒即停并返回失败，不标记已处理。
+
+验收状态：离线测试通过；2026-12-12 微信端到端实测：用户发图→桥接下载解密→Muse 看图正确描述并回复，已通。出站发图服务端已接受，手机端到达与正在输入可见性待用户确认。
+
 ## 回复速度（实测）
 
 - iLink 长轮询收消息近乎即时；正式回复约 8–12 秒，慢在唤醒 Muse 的回合，hook 5 秒已是最小轮询。
@@ -74,21 +85,22 @@ description: 把 Muse 本人接入个人微信官方 ClawBot 插件：用腾讯�
 每 1 分钟运行 `scripts/watchdog.sh`（Muse 定时任务或 cron）：桥接存活则静默；不在则从 `~/workspace/wechat-bridge/wechat-bridge.service` 副本恢复单元、`systemctl daemon-reload`、`enable --now` 拉起并确认 polling；日志 `errcode -14` 时停止重启，请用户重新扫码绑定。恢复成功后简短告知用户，正常时不打扰。
 即时确认语为多句轮换、不连着重复（`WECHAT_BRIDGE_ACK_TEXT` 可固定一句）。
 
-## 可靠性修复（2026-12-11）
+## Round-2 merge (2026-12-12, from gfydfhcf/wechat-ilink-muse-bridge, MIT)
 
-- 主动推送（`bridge.py push`）不再带 `context_token`：复用同一入站凭证约 9 次后会返回 `ret=-2 prepare failed` 被限流；不带凭证可连续发送。回复具体消息（`send`）仍带该消息的凭证。
-- 长轮询按服务器下发的 `longpolling_timeout_ms` 节奏（官方插件一致），客户端超时视为正常空轮询。
-- 消息先入队再推进 `get_updates_buf` 游标，崩溃重放不丢消息。
-- systemd 单元改为 `Type=notify` + `WatchdogSec=120` + `Restart=always`，桥接每轮轮询报平安，卡死自动重启。
-- hook 对超过 2 分钟未回复的消息自动重新唤醒补回，避免漏回。
-
-## 连续对话（2026-12-11）
-
-- 默认关闭即时确认（`WECHAT_BRIDGE_ACK=0`）和快捷回复（`WECHAT_BRIDGE_QUICK=0`）：三套回复叠加会重复、不连贯。只保留 Muse 本人回复。
-- hook 唤醒时先读 queue.jsonl 最近约 10 条上下文，接着对话回复，不重复已说过的话；多条未处理消息合并成一条连贯回复。
-
-## 主动消息节奏（2026-12-12）
-
-- 微信对主动连发有上限（约 9 条后 ret=-2），不要凑条数：每小时讲一个完整故事/趣事，每条内容充实一点，分 3–4 条发完即可。
-- 发送加了连接断开自动重试，避免故事发一半中断。
-- 用户回复后额度刷新，可继续连续对话。
+User chose deep-comparing the top Muse-in-WeChat bridge and merging
+its best features, still Muse herself replying, no other model:
+pre-send burst re-check (`send`/`send-media` exit 3 NEWER_PENDING when
+newer unprocessed messages arrived while composing; worker merges and
+resends to latest id, `--force` skips), quote restoration (quote_cache.json
+id->text/media for inbound + bot echo + confirmed sends, 30d/10000 cap,
+`[引用：...]` prepended), media Range resume-download (4 attempts),
+send-text guard (empty / `--`-leading bodies refused), `health` command
+(exit 0/1/2), `prune-media` (30d / 500MB, quote-referenced kept),
+unknown_senders.json pending list (id+count only, still ignored),
+single-instance serve flock, typing-ticket 9-min cache expiry.
+Skipped: warm-wait worker, update subscription, --llm daemon, short-bubble
+splitting. Offline tests passed; restarted, health healthy/polling.
+Round-1 media verified end-to-end 2026-12-12 15:09 CST: user sent an
+image, bridge downloaded+decrypted it, worker described it correctly and
+replied; outbound test image push-media accepted by server same day,
+phone-side arrival + typing visibility pending user confirmation.

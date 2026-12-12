@@ -30,17 +30,44 @@ for line in open(seen_file):
             pass
     elif len(parts) == 1:
         last_wake[parts[0]] = 0
+entries = []
 for line in open(queue, encoding="utf-8"):
     line = line.strip()
     if not line:
         continue
     try:
-        e = json.loads(line)
+        entries.append(json.loads(line))
     except Exception:
         continue
-    if not e.get("processed") and now - last_wake.get(str(e.get("id")), 0) > 120:
-        print(json.dumps({"id": str(e["id"]), "text": e.get("text", ""), "ts": e.get("ts", "")}, ensure_ascii=False))
-        break
+# Include recent context + every pending message in the payload so the
+# woken worker can reply immediately without a separate queue-read
+# tool round-trip (saves seconds; continuity is preserved).
+# Batch claim: if any unprocessed message was woken in the last 90s, a
+# worker is already replying — stay silent so a second worker does not
+# send an overlapping, repetitive reply (2026-12-12 incident: two
+# workers answered the same batch). Once it is processed, the next
+# poll wakes for whatever arrived meanwhile; after 90s unprocessed,
+# re-wake as a retry.
+unprocessed = [e for e in entries if not e.get("processed")]
+if unprocessed and any(now - last_wake.get(str(e.get("id")), 0) < 90
+                       for e in unprocessed):
+    pending = []
+else:
+    pending = unprocessed
+if pending:
+    first = pending[0]
+    context = [{"user": str(e.get("text", ""))[:200],
+                "angel_reply": str(e.get("reply_text", ""))[:300]}
+               for e in entries[-8:] if e.get("processed")]
+    print(json.dumps({
+        "id": str(first["id"]), "text": first.get("text", ""),
+        "ts": first.get("ts", ""),
+        "media_paths": first.get("media_paths", []),
+        "pending": [{"id": str(e["id"]), "text": e.get("text", ""),
+                     "media_paths": e.get("media_paths", [])}
+                    for e in pending],
+        "recent_context": context,
+    }, ensure_ascii=False))
 PY
 )"
 

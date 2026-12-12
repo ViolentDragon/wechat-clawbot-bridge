@@ -12,10 +12,10 @@ X-WECHAT-UIN: base64(decimal random uint32), iLink-App-Id: bot,
 iLink-App-ClientVersion: (major<<16)|(minor<<8)|patch of plugin version.
 Credentials are read from the plugin's saved account file; never printed.
 """
-import argparse, base64, json, os, random, re, signal, socket, sys, threading, time, urllib.request, urllib.error, uuid
+import argparse, base64, fcntl, hashlib, http.client, json, os, random, re, signal, socket, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request, urllib.error, uuid
 from datetime import datetime, timezone
 
-HOME = os.environ.get("BRIDGE_HOME") or os.path.expanduser("~")
+HOME = os.environ.get("BRIDGE_HOME") or ("/home/hatch" if os.path.isdir("/home/hatch/.openclaw") else os.path.expanduser("~"))
 BRIDGE_DIR = os.path.join(HOME, "workspace", "wechat-bridge")
 QUEUE = os.path.join(BRIDGE_DIR, "queue.jsonl")
 STATE = os.path.join(BRIDGE_DIR, "state.json")
@@ -64,6 +64,25 @@ QUICK_RULES = [
     (r"(测试|test)",
      ["测试成功，我能收到你的消息啦 ✅"]),
 ]
+
+# Merged 2026-12-12 from Mango123-oss/WeChat-bridge (MIT) at the user's
+# request, keeping Muse herself as the responder (no third-party fast
+# model): inbound image/file/video download+decrypt, outbound media,
+# native typing indicator, and >2000-char paragraph chunking.
+TYPING_ENABLED = os.environ.get("WECHAT_BRIDGE_TYPING", "1").lower() not in ("0", "false", "off", "no")
+CHUNK_SIZE = 2000
+MAX_MEDIA_BYTES = 100 << 20  # 100 MB, same cap as the source project
+MEDIA_DIR = os.path.join(BRIDGE_DIR, "media")
+# Merged 2026-12-12 (round 2) from gfydfhcf/wechat-ilink-muse-bridge
+# (MIT, the most-starred Muse-in-WeChat bridge), keeping Muse
+# herself as responder: pre-send burst re-check, quote restoration,
+# media resume-download, send-text guard, health/prune commands,
+# unknown-sender pending list, single-instance serve lock.
+QUOTE_CACHE = os.path.join(BRIDGE_DIR, "quote_cache.json")
+QUOTE_CACHE_TTL = 30 * 86400
+QUOTE_CACHE_CAP = 10000
+UNKNOWN_SENDERS = os.path.join(BRIDGE_DIR, "unknown_senders.json")
+SERVE_LOCK = os.path.join(BRIDGE_DIR, "serve.lock")
 
 def quick_reply(text):
     if not QUICK_ENABLED:
@@ -148,7 +167,8 @@ def extract_text(msg):
         elif t == 2:
             parts.append("[图片]")
         elif t == 4:
-            parts.append("[文件]")
+            fn = (item.get("file_item") or {}).get("file_name") or ""
+            parts.append(f"[文件：{fn}]" if fn else "[文件]")
         elif t == 5:
             parts.append("[视频]")
     return "\n".join(p for p in parts if p)
@@ -163,7 +183,134 @@ def queue_entries():
                 except Exception: pass
     return out
 
-def send_text(acct, to_user_id, context_token, text, timeout=15):
+# ---- Quote cache (merged round 2) ----
+# When the user quotes a message, ref_msg carries only the quoted
+# message's id (or id + partial_text fragment), never the original.
+# Cache id -> {text, kind, from, at, media_path?} for inbound user
+# messages, bot echoes, and confirmed sends, so a quote can be
+# restored. Best-effort: a lost/corrupt cache only costs one quote
+# resolution, never a duplicate send, so it degrades to empty.
+def _load_quote_cache():
+    try:
+        data = json.load(open(QUOTE_CACHE, encoding="utf-8"))
+    except Exception:
+        return {"by_id": {}, "by_svr": {}}
+    if not isinstance(data, dict):
+        return {"by_id": {}, "by_svr": {}}
+    return {"by_id": data.get("by_id") if isinstance(data.get("by_id"), dict) else {},
+            "by_svr": data.get("by_svr") if isinstance(data.get("by_svr"), dict) else {}}
+
+def quote_cache_upsert(entries, svr_map=None):
+    if not entries and not svr_map:
+        return
+    try:
+        fd = os.open(QUOTE_CACHE + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            cache = _load_quote_cache()
+            cache["by_id"].update(entries)
+            if svr_map:
+                cache["by_svr"].update(svr_map)
+            now = int(time.time())
+            by_id = cache["by_id"]
+            for mid in [m for m, e in by_id.items()
+                        if now - int(e.get("at", 0) or 0) > QUOTE_CACHE_TTL]:
+                del by_id[mid]
+            if len(by_id) > QUOTE_CACHE_CAP:
+                ordered = sorted(by_id.items(),
+                                 key=lambda kv: kv[1].get("at", 0))
+                for mid, _ in ordered[:len(by_id) - QUOTE_CACHE_CAP]:
+                    del by_id[mid]
+            cache["by_svr"] = {s: m for s, m in cache["by_svr"].items()
+                               if m in by_id}
+            atomic_write(QUOTE_CACHE,
+                         json.dumps(cache, ensure_ascii=False))
+            os.chmod(QUOTE_CACHE, 0o600)
+        finally:
+            os.close(fd)
+    except Exception as e:
+        log(f"quote cache upsert failed: {type(e).__name__}")
+
+def resolve_quote(msg):
+    """(quoted_text, quoted_media_path) for any ref_msg in msg."""
+    for item in msg.get("item_list") or []:
+        ref = item.get("ref_msg")
+        if not isinstance(ref, dict) or not ref:
+            continue
+        cache = _load_quote_cache()
+        ref_item = ref.get("message_item") or {}
+        target = ref_item.get("msg_id") or ref.get("msg_id")
+        svr_map = {}
+        if ref.get("svr_id") and target:
+            svr_map[str(ref["svr_id"])] = str(target)
+        if not target and ref.get("svr_id"):
+            target = cache["by_svr"].get(str(ref["svr_id"]))
+        entry = cache["by_id"].get(str(target)) if target else None
+        if svr_map:
+            quote_cache_upsert({}, svr_map)
+        if entry:
+            return entry.get("text", ""), entry.get("media_path", "")
+        partial = ref.get("partial_text") or {}
+        frag = "".join(str(partial.get(k) or "")
+                       for k in ("start", "end")).strip()
+        title = str(ref.get("title") or "").strip()
+        return (frag or title), ""
+    return "", ""
+
+def note_unknown_sender(sender):
+    """Record a non-bound sender id + count for manual approval
+    (e.g. the user's second WeChat account). Id only, no content;
+    the message itself is still ignored, never queued."""
+    try:
+        try:
+            data = json.load(open(UNKNOWN_SENDERS, encoding="utf-8"))
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        rec = data.get(sender) or {"count": 0, "first_seen": now_iso()}
+        rec["count"] = int(rec.get("count", 0)) + 1
+        rec["last_seen"] = now_iso()
+        data[sender] = rec
+        atomic_write(UNKNOWN_SENDERS,
+                     json.dumps(data, ensure_ascii=False, indent=1))
+        os.chmod(UNKNOWN_SENDERS, 0o600)
+    except Exception:
+        pass
+
+def validate_send_text(text):
+    """Refuse empty or flag-like bodies (their 2026-10-27 incident:
+    a worker's '--key' slid into the body position and was sent)."""
+    if text is None or not str(text).strip():
+        return "SEND_TEXT_EMPTY"
+    if str(text).strip().startswith("--"):
+        return "SEND_TEXT_LOOKS_LIKE_FLAG"
+    return None
+
+def newer_pending(entries, mid):
+    """Unprocessed entries queued after mid (burst re-check)."""
+    idx = next((i for i, e in enumerate(entries)
+                if str(e["id"]) == str(mid)), None)
+    if idx is None:
+        return []
+    return [e for e in entries[idx + 1:] if not e.get("processed")]
+
+def chunk_text(text, size=CHUNK_SIZE):
+    """Split >size text on paragraph boundaries (hard-split long paras)."""
+    if len(text) <= size:
+        return [text]
+    chunks, cur = [], ""
+    for para in text.split("\n"):
+        if cur and len(cur) + len(para) + 1 > size:
+            chunks.append(cur); cur = ""
+        while len(para) > size:
+            chunks.append(para[:size]); para = para[size:]
+        cur = f"{cur}\n{para}" if cur else para
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+def _send_text_one(acct, to_user_id, context_token, text, timeout=15):
     body = {"msg": {
         "from_user_id": "", "to_user_id": to_user_id,
         "client_id": f"muse-bridge-{uuid.uuid4()}",
@@ -180,6 +327,74 @@ def send_text(acct, to_user_id, context_token, text, timeout=15):
         except Exception as e:
             last = e; time.sleep(2 + attempt * 2)
     raise last
+
+def send_text(acct, to_user_id, context_token, text, timeout=15):
+    """Send text, chunking anything over CHUNK_SIZE chars.
+
+    Chunks are spaced ~1.5s so a long reply does not burst into the
+    gateway's consecutive-send limit. Returns the last chunk's response;
+    stops and returns early if a chunk is rejected (ret != 0), so the
+    caller does not mark the message processed on a partial send.
+    """
+    resp = {"ret": 0}
+    for i, chunk in enumerate(chunk_text(text)):
+        if i:
+            time.sleep(1.5)
+        resp = _send_text_one(acct, to_user_id, context_token, chunk,
+                              timeout=timeout)
+        if resp.get("ret") not in (None, 0):
+            log(f"send chunk {i + 1} rejected ret={resp.get('ret')}")
+            return resp
+    return resp
+
+# ---- Typing indicator (merged 2026-12-12) ----
+# getconfig (ilink_user_id + context_token) -> typing_ticket, then
+# sendtyping status 1=start / 2=stop. Best-effort only: a typing
+# failure must never block queueing or a real reply.
+_typing_tickets = {}
+
+def send_typing_indicator(acct, to_user_id, context_token, start):
+    if not TYPING_ENABLED or not context_token:
+        return False
+    for attempt in range(2):
+        try:
+            cached = _typing_tickets.get(to_user_id)
+            # Ticket cache with 9-minute expiry (round-2 merge).
+            ticket = cached[0] if cached and \
+                time.time() - cached[1] < 540 else ""
+            if not ticket:
+                cfg = api_post(acct, "ilink/bot/getconfig", {
+                    "ilink_user_id": to_user_id,
+                    "context_token": context_token,
+                }, timeout=10)
+                ticket = cfg.get("typing_ticket") or ""
+                if ticket:
+                    _typing_tickets[to_user_id] = (ticket, time.time())
+            if not ticket:
+                return False
+            api_post(acct, "ilink/bot/sendtyping", {
+                "ilink_user_id": to_user_id,
+                "typing_ticket": ticket,
+                "status": 1 if start else 2,
+            }, timeout=10)
+            return True
+        except Exception as e:
+            _typing_tickets.pop(to_user_id, None)
+            if attempt == 0:
+                time.sleep(1)
+            else:
+                log(f"typing {'start' if start else 'stop'} failed: {type(e).__name__}")
+    return False
+
+def maybe_typing(acct, entry, start=True):
+    """Fire-and-forget typing start when a message is queued."""
+    if not TYPING_ENABLED:
+        return
+    def _send():
+        if send_typing_indicator(acct, entry["from_user_id"],
+                                 entry.get("context_token", ""), start):
+            log(f"typing {'start' if start else 'stop'} sent for id={entry['id']}")
+    threading.Thread(target=_send, daemon=True).start()
 
 def maybe_ack(acct, entry, st):
     """Fire-and-forget instant ack; never blocks queueing or marks processed.
@@ -222,6 +437,15 @@ def sd_notify(msg):
         pass
 
 def serve():
+    # Single-instance lock (round-2 merge): two consumers polling the
+    # same account steal each other's messages (2026-12-11 incident).
+    # First serve wins; a second one exits quietly instead of fighting.
+    lock_fd = os.open(SERVE_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        log("another serve instance holds the lock; exiting")
+        return 0
     acct = load_account()
     st = load_state()
     if not st.get("get_updates_buf"):
@@ -248,15 +472,39 @@ def serve():
         log("notifystart ok")
     except Exception as e:
         log(f"notifystart failed: {type(e).__name__}")
+    # Silent-stale guard: the iLink session can go stale server-side while
+    # getupdates keeps returning msgs=0, so polling health alone cannot
+    # detect it (2026-12-12 incident). Proactively renew the session
+    # (notifystop -> notifystart, the same lifecycle a restart performs)
+    # between polls, without waiting for the user to notice.
+    refresh_sec = int(os.environ.get("WECHAT_BRIDGE_REFRESH_SEC", "180"))
+    last_refresh = time.time()
+    last_typing_refresh = 0.0
+    st["last_session_refresh"] = now_iso(); save_state(st)
 
     sd_notify("READY=1")
     failures = 0
     # Follow the official plugin: server-directed long-poll timeout
     # (resp.longpolling_timeout_ms), default 35s. Client-side timeout
     # is a normal empty poll, not a failure.
-    next_timeout = 35
+    next_timeout = 15
     log(f"serve started account={acct['account_id']}")
     while not stopping["flag"]:
+        if refresh_sec > 0 and time.time() - last_refresh >= refresh_sec:
+            last_refresh = time.time()
+            try:
+                try:
+                    api_post(acct, "ilink/bot/msg/notifystop", {}, timeout=5)
+                except Exception:
+                    pass
+                api_post(acct, "ilink/bot/msg/notifystart", {}, timeout=10)
+                st["last_session_refresh"] = now_iso()
+                st.pop("last_session_refresh_error", None)
+                log("session refresh ok")
+            except Exception as e:
+                st["last_session_refresh_error"] = type(e).__name__
+                log(f"session refresh failed: {type(e).__name__}")
+            save_state(st)
         poll_started = time.time()
         try:
             resp = api_post(acct, "ilink/bot/getupdates",
@@ -269,8 +517,10 @@ def serve():
             failures += 1
             log(f"getupdates error ({failures}): {type(e).__name__}: {e}")
             st["status"] = "error"; st["last_error"] = f"{type(e).__name__}"; save_state(st)
-            time.sleep(30 if failures >= 3 else 2)
-            if failures >= 3: failures = 0
+            # Fast reconnect: proxy drops long-polls often; a 30s backoff
+            # (official plugin style) leaves messages unreceived.
+            time.sleep(1)
+            if failures >= 10: failures = 0
             continue
         ret, errcode = resp.get("ret"), resp.get("errcode")
         if (ret not in (None, 0)) or (errcode not in (None, 0)):
@@ -280,23 +530,38 @@ def serve():
                 return 3
             failures += 1
             log(f"getupdates api error ret={ret} errcode={errcode} errmsg={resp.get('errmsg','')} ({failures})")
-            time.sleep(30 if failures >= 3 else 2)
-            if failures >= 3: failures = 0
+            # Fast reconnect: proxy drops long-polls often; a 30s backoff
+            # (official plugin style) leaves messages unreceived.
+            time.sleep(1)
+            if failures >= 10: failures = 0
             continue
         failures = 0
         if resp.get("longpolling_timeout_ms"):
-            next_timeout = max(5, int(resp["longpolling_timeout_ms"]) / 1000)
+            # Cap at 15s: the egress proxy kills longer idle long-polls
+            # (RemoteDisconnected), losing messages sent meanwhile.
+            next_timeout = min(15, max(5, int(resp["longpolling_timeout_ms"]) / 1000))
         msgs = resp.get("msgs") or []
+        if msgs:
+            st["last_inbound_at"] = now_iso()
         sd_notify("WATCHDOG=1")
         log(f"poll ok msgs={len(msgs)} took={time.time()-poll_started:.1f}s next_timeout={next_timeout:.0f}s")
         st["status"] = "polling"; st["last_poll_ok"] = now_iso()
         seen = set(st["seen_ids"])
         for msg in resp.get("msgs") or []:
             if msg.get("message_type") == 2:
-                continue  # bot's own outbound echo
+                # Bot's own outbound echo: cache for quote restoration,
+                # never queue.
+                echo_text = extract_text(msg)
+                if echo_text and msg.get("message_id"):
+                    quote_cache_upsert({str(msg["message_id"]): {
+                        "text": echo_text, "kind": "text", "from": "bot",
+                        "at": int(time.time())}})
+                continue
             sender = msg.get("from_user_id", "")
             if acct["user_id"] and sender != acct["user_id"]:
-                log(f"ignored message from non-bound sender {sender}")
+                log("ignored message from non-bound sender "
+                    "(recorded in unknown_senders.json)")
+                note_unknown_sender(sender)
                 continue
             mid = str(msg.get("message_id") or msg.get("client_id") or uuid.uuid4())
             if mid in seen:
@@ -304,9 +569,38 @@ def serve():
             text = extract_text(msg)
             if not text:
                 continue
+            # Download+decrypt inbound image/file/video before queueing
+            # so the woken worker can actually see it (best-effort: a
+            # failed download keeps the placeholder text, never loses
+            # the message itself).
+            media_paths = []
+            try:
+                media_paths = save_inbound_media(msg, mid)
+            except Exception as e:
+                log(f"inbound media save failed id={mid}: {type(e).__name__}")
+            if media_paths:
+                text = text + "\n" + "\n".join(
+                    f"[媒体已保存：{p}]" for p in media_paths)
+            # Quote restoration: prepend the quoted original so the
+            # worker sees what the user is referring to.
+            quoted_text, quoted_media = resolve_quote(msg)
+            if quoted_text:
+                text = f"[引用：{quoted_text}]\n{text}"
+            if quoted_media and os.path.isfile(quoted_media) \
+                    and quoted_media not in media_paths:
+                media_paths.append(quoted_media)
+                text += f"\n[引用媒体已保存：{quoted_media}]"
+            # Cache this inbound message so it can be quoted later.
+            cache_entry = {"text": extract_text(msg), "kind": "text",
+                           "from": "user", "at": int(time.time())}
+            if media_paths:
+                cache_entry["media_path"] = media_paths[0]
+            quote_cache_upsert({mid: cache_entry})
             entry = {"id": mid, "ts": now_iso(), "from_user_id": sender,
                      "context_token": msg.get("context_token", ""),
                      "text": text, "processed": False}
+            if media_paths:
+                entry["media_paths"] = media_paths
             quick = quick_reply(text)
             if quick:
                 try:
@@ -328,6 +622,13 @@ def serve():
             seen.add(mid)
             log(f"queued message id={mid} chars={len(text)} processed={entry['processed']}")
             if not entry["processed"]:
+                # Native "对方正在输入…" while Muse composes the reply;
+                # replaces the old canned ack (disabled by user rules).
+                try:
+                    maybe_typing(acct, entry, start=True)
+                    last_typing_refresh = time.time()
+                except Exception as e:
+                    log(f"typing skipped: {type(e).__name__}")
                 try:
                     maybe_ack(acct, entry, st)
                 except Exception as e:
@@ -338,6 +639,23 @@ def serve():
             st["get_updates_buf"] = resp["get_updates_buf"]
         st["seen_ids"] = list(seen)[-500:]
         save_state(st)
+        # Keep the typing indicator alive while a recent message is
+        # still awaiting Muse's reply (it expires server-side);
+        # stop refreshing after 5 minutes so a stuck message does not
+        # show "typing" forever. The reply send stops it explicitly.
+        if TYPING_ENABLED and time.time() - last_typing_refresh >= 12:
+            try:
+                pending = [e for e in queue_entries()
+                           if not e.get("processed")]
+                if pending:
+                    latest = pending[-1]
+                    age = time.time() - datetime.fromisoformat(
+                        latest["ts"]).timestamp()
+                    if age < 300:
+                        maybe_typing(acct, latest, start=True)
+                        last_typing_refresh = time.time()
+            except Exception:
+                pass
     try:
         api_post(acct, "ilink/bot/msg/notifystop", {}, timeout=10)
     except Exception:
@@ -346,7 +664,11 @@ def serve():
     log("serve stopped")
     return 0
 
-def send(mid, text):
+def send(mid, text, force=False):
+    err = validate_send_text(text)
+    if err:
+        print(f"{err}: refusing to send empty or flag-like text")
+        return 1
     acct = load_account()
     entries = queue_entries()
     entry = next((e for e in entries if str(e["id"]) == str(mid)), None)
@@ -354,12 +676,32 @@ def send(mid, text):
         print(f"queue id not found: {mid}"); return 1
     if entry.get("processed"):
         print(f"already processed: {mid}"); return 0
+    # Pre-send burst re-check (round-2 merge): if newer messages
+    # arrived while the reply was being composed, do not send a
+    # stale reply. Exit 3 tells the worker to merge them into one
+    # reply addressed to the latest pending id.
+    if not force:
+        newer = newer_pending(entries, mid)
+        if newer:
+            print(f"NEWER_PENDING count={len(newer)} "
+                  f"latest_id={newer[-1]['id']}: merge and resend "
+                  f"to the latest id")
+            return 3
     resp = send_text(acct, entry["from_user_id"],
                      entry.get("context_token", ""), text, timeout=15)
     if resp.get("ret") not in (None, 0):
         print(f"send failed ret={resp.get('ret')} errmsg={resp.get('errmsg','')}"); return 1
     entry["processed"] = True; entry["replied_at"] = now_iso()
+    # Remember what we said so the next wake can avoid repeating it
+    # (user complaint 2026-12-12: same question asked three times).
+    entry["reply_text"] = text
     atomic_write(QUEUE, "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
+    if resp.get("message_id"):
+        quote_cache_upsert({str(resp["message_id"]): {
+            "text": text, "kind": "text", "from": "bot",
+            "at": int(time.time())}})
+    send_typing_indicator(acct, entry["from_user_id"],
+                          entry.get("context_token", ""), start=False)
     print(f"sent reply for id={mid} server_message_id={resp.get('message_id','')}")
     return 0
 
@@ -379,6 +721,10 @@ def push(text, with_context=False):
     carrying the latest inbound context_token, which may draw on a
     separate quota. Never use it for a whole batch.
     """
+    err = validate_send_text(text)
+    if err:
+        print(f"{err}: refusing to send empty or flag-like text")
+        return 1
     acct = load_account()
     entries = [e for e in queue_entries() if e.get("from_user_id")]
     if not entries:
@@ -388,7 +734,653 @@ def push(text, with_context=False):
     resp = send_text(acct, entry["from_user_id"], token, text, timeout=15)
     if resp.get("ret") not in (None, 0):
         print(f"push failed ret={resp.get('ret')} errmsg={resp.get('errmsg','')}"); return 1
+    # Anti-repeat ledger for proactive messages: hourly/daily pushes
+    # must not reuse a topic, opening, or question already sent.
+    try:
+        with open(os.path.join(BRIDGE_DIR, "sent.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": now_iso(), "text": text},
+                               ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    if resp.get("message_id"):
+        quote_cache_upsert({str(resp["message_id"]): {
+            "text": text, "kind": "text", "from": "bot",
+            "at": int(time.time())}})
     print(f"pushed server_message_id={resp.get('message_id','')}")
+    return 0
+
+# ---- Voice sending (added 2026-12-12, user asked Angel to send voice) ----
+# Protocol from official plugin: getuploadurl (media_type VOICE=4) ->
+# AES-128-ECB encrypt -> POST ciphertext to CDN -> sendmessage with
+# item type 3 voice_item {media:{encrypt_query_param, aes_key, encrypt_type:1},
+# encode_type:7 (mp3), sample_rate, playtime (ms), text}.
+# NOTE aes_key quirk copied from plugin send.ts: base64 of the hex STRING.
+CDN_BASE_URL = "https://novac2c.cdn.weixin.qq.com/c2c"
+
+def aes_ecb_encrypt(plaintext, key):
+    p = subprocess.run(["openssl", "enc", "-aes-128-ecb", "-K", key.hex()],
+                       input=plaintext, capture_output=True)
+    if p.returncode != 0:
+        raise RuntimeError("openssl aes failed")
+    return p.stdout
+
+def upload_media(acct, to_user_id, file_path, media_type):
+    plaintext = open(file_path, "rb").read()
+    rawsize = len(plaintext)
+    filesize = ((rawsize + 1 + 15) // 16) * 16
+    filekey = os.urandom(16).hex()
+    aeskey = os.urandom(16)
+    resp = api_post(acct, "ilink/bot/getuploadurl", {
+        "filekey": filekey, "media_type": media_type, "to_user_id": to_user_id,
+        "rawsize": rawsize, "rawfilemd5": hashlib.md5(plaintext).hexdigest(),
+        "filesize": filesize, "no_need_thumb": True, "aeskey": aeskey.hex(),
+    }, timeout=30)
+    upload_url = (resp.get("upload_full_url") or "").strip()
+    if not upload_url:
+        param = resp.get("upload_param")
+        if not param:
+            raise RuntimeError(f"getuploadurl no url resp keys={list(resp)} ret={resp.get('ret')}")
+        upload_url = (f"{CDN_BASE_URL}/upload?encrypted_query_param="
+                      f"{urllib.parse.quote(param, safe='')}&filekey={filekey}")
+    ciphertext = aes_ecb_encrypt(plaintext, aeskey)
+    req = urllib.request.Request(upload_url, data=ciphertext, method="POST",
+                                 headers={"Content-Type": "application/octet-stream"})
+    with urllib.request.urlopen(req, timeout=300) as r:
+        download_param = r.headers.get("x-encrypted-param")
+        if r.status != 200 or not download_param:
+            raise RuntimeError(f"cdn upload status={r.status} param={'yes' if download_param else 'no'}")
+    return {"download_param": download_param, "aeskey_hex": aeskey.hex(),
+            "file_size": rawsize, "cipher_size": filesize}
+
+# ---- Inbound media download/decrypt (merged 2026-12-12) ----
+# Adapted from Mango123-oss/WeChat-bridge wxcrypto.py/wxmedia.py (MIT),
+# reimplemented on openssl (already used for encrypt above) so no new
+# dependency is needed in this environment. The CDN aes_key comes in
+# 4 shapes: 16 raw bytes / 32 hex chars / base64(16 bytes) /
+# base64(32 hex chars); image_item.aeskey takes priority over
+# media.aes_key, and video must use the encrypt_query_param URL
+# (full_url data does not decrypt for video).
+
+def _is_hex_bytes(b):
+    return all((48 <= c <= 57) or (97 <= c <= 102) or (65 <= c <= 70)
+               for c in b)
+
+def parse_aes_key(s):
+    if isinstance(s, str):
+        s = s.encode("utf-8")
+    if len(s) == 16:
+        return bytes(s)
+    if len(s) == 32 and _is_hex_bytes(s):
+        return bytes.fromhex(s.decode("ascii"))
+    for alt in (None, b"-_"):
+        data = s.strip()
+        pad = (-len(data)) % 4
+        try:
+            decoded = base64.b64decode(data + b"=" * pad, altchars=alt,
+                                       validate=True)
+        except Exception:
+            continue
+        if len(decoded) == 32 and _is_hex_bytes(decoded):
+            return bytes.fromhex(decoded.decode("ascii"))
+        if len(decoded) == 16:
+            return decoded
+    raise ValueError(f"aes_key format not recognised (len={len(s)})")
+
+def sniff_ext(data):
+    """Extension from magic bytes for the types WeChat media carries."""
+    if data[:3] == b"\xff\xd8\xff": return "jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n": return "png"
+    if data[:4] == b"GIF8": return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP": return "webp"
+    if b"ftyp" in data[:32]: return "mp4"
+    if data[:4] == b"PK\x03\x04": return "zip"
+    if data[:4] == b"%PDF": return "pdf"
+    if data[:3] == b"ID3": return "mp3"
+    return ""
+
+def aes_decrypt_openssl(ciphertext, key, mode="ecb", iv=None):
+    """AES decrypt via openssl; PKCS7 unpad is openssl's default."""
+    bits = len(key) * 8
+    cmd = ["openssl", "enc", f"-aes-{bits}-{mode}", "-d", "-K", key.hex()]
+    if iv is not None:
+        cmd += ["-iv", iv.hex()]
+    p = subprocess.run(cmd, input=ciphertext, capture_output=True)
+    if p.returncode != 0 or not p.stdout:
+        raise RuntimeError("openssl aes decrypt failed")
+    return p.stdout
+
+def decrypt_media_bytes(encrypted, media, aeskey_item):
+    if sniff_ext(encrypted):
+        return encrypted  # already plaintext
+    candidates = []
+    for raw in (aeskey_item, media.get("aes_key") or ""):
+        if not raw:
+            continue
+        try:
+            k = parse_aes_key(raw)
+        except Exception:
+            continue
+        if k not in candidates:
+            candidates.append(k)
+    if not candidates:
+        raise ValueError("no usable AES key in media/item")
+    for key in candidates:
+        try:
+            return aes_decrypt_openssl(encrypted, key)
+        except Exception:
+            continue
+    # Fallback variants (notably video): whichever combo yields a
+    # recognisable file header wins.
+    for raw in (aeskey_item, media.get("aes_key") or ""):
+        if not raw:
+            continue
+        raw_b = raw.encode("utf-8") if isinstance(raw, str) else raw
+        derivations = []
+        for alt in (None, b"-_"):
+            data = raw_b.strip()
+            pad = (-len(data)) % 4
+            try:
+                dec = base64.b64decode(data + b"=" * pad, altchars=alt,
+                                       validate=True)
+            except Exception:
+                continue
+            if len(dec) == 32:
+                derivations += [dec, dec[:16], hashlib.md5(dec).digest()]
+        for kb in derivations:
+            for mode, iv in (("ecb", None), ("cbc", b"\x00" * 16)):
+                try:
+                    plain = aes_decrypt_openssl(encrypted, kb, mode, iv)
+                except Exception:
+                    continue
+                if sniff_ext(plain):
+                    return plain
+    raise ValueError("all decrypt strategies failed")
+
+def extract_media_items(msg):
+    """Image/file/video items of an inbound message (voice skipped:
+    its transcript already flows through extract_text)."""
+    out = []
+    for item in msg.get("item_list") or []:
+        t = item.get("type")
+        if t not in (2, 4, 5):
+            continue
+        sub = (item.get("image_item") or item.get("video_item")
+               or item.get("file_item") or {})
+        media = sub.get("media") or {}
+        if not media:
+            continue
+        out.append({"item_type": t,
+                    "kind": {2: "image", 5: "video", 4: "file"}[t],
+                    "media": media,
+                    "aeskey": sub.get("aeskey") or "",
+                    "file_name": sub.get("file_name") or ""})
+    return out
+
+def _http_get_range(url, start=0, timeout=60):
+    """GET url resuming from byte offset start (round-2 merge).
+    Returns (status, data, total_or_None, complete)."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if start:
+        headers["Range"] = f"bytes={start}-"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        status = r.status
+        total = None
+        cr = r.headers.get("Content-Range")
+        if cr and "/" in cr:
+            try:
+                total = int(cr.rsplit("/", 1)[1])
+            except ValueError:
+                pass
+        if total is None:
+            cl = r.headers.get("Content-Length")
+            if cl:
+                try:
+                    total = int(cl) + (start if status == 206 else 0)
+                except ValueError:
+                    pass
+        try:
+            data = r.read(MAX_MEDIA_BYTES + 1)
+            complete = True
+        except http.client.IncompleteRead as e:
+            data = e.partial or b""
+            complete = False
+        return status, data, total, complete
+
+def download_with_resume(urls):
+    """Download ciphertext with Range resume + backoff (4 attempts
+    per source); weak links often die at 90% on a full re-download."""
+    for url in urls:
+        buf, total = b"", None
+        for attempt in range(4):
+            try:
+                status, chunk, total, complete = _http_get_range(
+                    url, start=len(buf), timeout=60)
+            except Exception:
+                time.sleep(2 * (attempt + 1))
+                continue
+            if total is not None and total > MAX_MEDIA_BYTES:
+                return None
+            buf = buf + chunk if status == 206 and buf else chunk
+            if len(buf) > MAX_MEDIA_BYTES:
+                return None
+            if total is not None and len(buf) >= total:
+                return buf
+            if complete and buf:
+                return buf
+            time.sleep(2 * (attempt + 1))
+        if buf and (total is None or len(buf) >= total):
+            return buf
+    return None
+
+def save_inbound_media(msg, mid):
+    """Download+decrypt inbound media to media/YYYYMMDD/ (0600).
+
+    Best-effort per item; returns saved absolute paths. Raw messages
+    and media keys are never written to disk or logs.
+    """
+    items = extract_media_items(msg)
+    if not items:
+        return []
+    day = datetime.now().strftime("%Y%m%d")
+    dest_dir = os.path.join(MEDIA_DIR, day)
+    os.makedirs(dest_dir, exist_ok=True)
+    paths = []
+    for i, it in enumerate(items):
+        media = it["media"]
+        urls = []
+        param = media.get("encrypt_query_param") or ""
+        if param:
+            urls.append(f"{CDN_BASE_URL}/download?encrypted_query_param="
+                        + urllib.parse.quote(param, safe=""))
+        if media.get("full_url"):
+            urls.append(media["full_url"])
+        encrypted = download_with_resume(urls)
+        if not encrypted:
+            log(f"media download failed kind={it['kind']}")
+            continue
+        try:
+            plain = decrypt_media_bytes(encrypted, media, it["aeskey"])
+        except Exception as e:
+            log(f"media decrypt failed kind={it['kind']}: {e}")
+            continue
+        if it["kind"] == "file" and it["file_name"]:
+            safe = re.sub(r"[/\\:\x00-\x1f]", "_",
+                          os.path.basename(it["file_name"])).strip()
+            fname = f"{mid}_{safe}" if safe else f"{mid}_file.bin"
+        else:
+            ext = sniff_ext(plain) or {"image": "jpg", "video": "mp4",
+                                       "file": "bin"}[it["kind"]]
+            fname = f"{mid}_{it['kind']}_{i}.{ext}"
+        dest = os.path.join(dest_dir, fname)
+        tmp = dest + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(plain)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest)
+        paths.append(dest)
+        log(f"media saved kind={it['kind']} bytes={len(plain)} path={dest}")
+    return paths
+
+# ---- Outbound media (merged 2026-12-12) ----
+# getuploadurl media_type numbering differs from item types:
+# upload IMAGE=1 VIDEO=2 FILE=3 VOICE=4; item IMAGE=2 FILE=4 VIDEO=5.
+_UPLOAD_TYPE = {2: 1, 5: 2, 4: 3}
+
+def media_item_type_from_path(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"):
+        return 2
+    if ext in (".mp4", ".mov", ".avi", ".mkv"):
+        return 5
+    return 4
+
+def send_media_item(acct, to_user_id, context_token, file_path, caption=""):
+    """Upload-then-send one image/video/file; caption goes first."""
+    if not os.path.isfile(file_path):
+        raise ValueError(f"media file not found: {file_path}")
+    raw_size = os.path.getsize(file_path)
+    if raw_size > MAX_MEDIA_BYTES:
+        raise ValueError("media file over 100MB cap")
+    item_type = media_item_type_from_path(file_path)
+    up = upload_media(acct, to_user_id, file_path,
+                      media_type=_UPLOAD_TYPE[item_type])
+    ref = {"encrypt_query_param": up["download_param"],
+           "aes_key": base64.b64encode(up["aeskey_hex"].encode()).decode(),
+           "encrypt_type": 1}
+    if item_type == 2:
+        item = {"type": 2, "image_item": {"media": ref,
+                                          "mid_size": up["cipher_size"]}}
+    elif item_type == 5:
+        item = {"type": 5, "video_item": {"media": ref,
+                                          "video_size": up["cipher_size"]}}
+    else:
+        item = {"type": 4, "file_item": {
+            "media": ref,
+            "file_name": os.path.basename(file_path),
+            "len": str(raw_size)}}
+    if caption:
+        resp = send_text(acct, to_user_id, context_token, caption,
+                         timeout=15)
+        if resp.get("ret") not in (None, 0):
+            return resp
+    body = {"msg": {
+        "from_user_id": "", "to_user_id": to_user_id,
+        "client_id": f"muse-bridge-{uuid.uuid4()}",
+        "message_type": 2, "message_state": 2,
+        "item_list": [item],
+        "context_token": context_token or None,
+    }}
+    return api_post(acct, "ilink/bot/sendmessage", body, timeout=30)
+
+def send_media(mid, file_path, caption="", force=False):
+    if caption and validate_send_text(caption):
+        print("SEND_TEXT_LOOKS_LIKE_FLAG: refusing flag-like caption")
+        return 1
+    acct = load_account()
+    entries = queue_entries()
+    entry = next((e for e in entries if str(e["id"]) == str(mid)), None)
+    if entry is None:
+        print(f"queue id not found: {mid}"); return 1
+    if entry.get("processed"):
+        print(f"already processed: {mid}"); return 0
+    if not force:
+        newer = newer_pending(entries, mid)
+        if newer:
+            print(f"NEWER_PENDING count={len(newer)} "
+                  f"latest_id={newer[-1]['id']}: merge and resend "
+                  f"to the latest id")
+            return 3
+    resp = send_media_item(acct, entry["from_user_id"],
+                           entry.get("context_token", ""),
+                           file_path, caption)
+    if resp.get("ret") not in (None, 0):
+        print(f"send-media failed ret={resp.get('ret')} "
+              f"errmsg={resp.get('errmsg','')}"); return 1
+    entry["processed"] = True; entry["replied_at"] = now_iso()
+    entry["reply_text"] = (caption + " " if caption else "") + \
+        f"[媒体：{os.path.basename(file_path)}]"
+    atomic_write(QUEUE, "".join(json.dumps(e, ensure_ascii=False) + "\n"
+                                for e in entries))
+    send_typing_indicator(acct, entry["from_user_id"],
+                          entry.get("context_token", ""), start=False)
+    print(f"sent media reply for id={mid} "
+          f"server_message_id={resp.get('message_id','')}")
+    return 0
+
+def push_media(file_path, caption="", with_context=False):
+    acct = load_account()
+    entries = [e for e in queue_entries() if e.get("from_user_id")]
+    if not entries:
+        print("no queue entry to identify the bound user"); return 1
+    entry = entries[-1]
+    token = entry.get("context_token", "") if with_context else ""
+    resp = send_media_item(acct, entry["from_user_id"], token,
+                           file_path, caption)
+    if resp.get("ret") not in (None, 0):
+        print(f"push-media failed ret={resp.get('ret')} "
+              f"errmsg={resp.get('errmsg','')}"); return 1
+    try:
+        with open(os.path.join(BRIDGE_DIR, "sent.jsonl"), "a",
+                  encoding="utf-8") as f:
+            f.write(json.dumps(
+                {"ts": now_iso(),
+                 "text": (caption + " " if caption else "") +
+                         f"[媒体：{os.path.basename(file_path)}]"},
+                ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    print(f"pushed media server_message_id={resp.get('message_id','')}")
+    return 0
+
+def synthesize_mp3(text):
+    """Piper offline TTS -> Tencent SILK (silk_path, playtime_ms, 24000).
+
+    WeChat only renders SILK voice bubbles (encode_type=6); an mp3
+    voice_item (encode_type=7) is accepted by the API but silently
+    dropped by the client (verified 2026-12-12, user never received it).
+    """
+    venv_py = os.path.join(BRIDGE_DIR, "tts-venv", "bin", "python")
+    py = venv_py if os.path.exists(venv_py) else sys.executable
+    fd, silk = tempfile.mkstemp(suffix=".silk", prefix="angel-voice-")
+    os.close(fd)
+    p = subprocess.run([py, os.path.join(BRIDGE_DIR, "tts.py"), silk],
+                       input=text.encode("utf-8"), capture_output=True, timeout=120)
+    if p.returncode != 0:
+        raise RuntimeError(f"tts failed: {p.stderr.decode('utf-8', 'replace')[-300:]}")
+    dur = subprocess.run([py, "-c",
+                          "import pilk,sys; print(pilk.get_duration(sys.argv[1]))", silk],
+                         capture_output=True, text=True)
+    try:
+        playtime_ms = int(float(dur.stdout.strip()))
+    except ValueError:
+        playtime_ms = max(1000, os.path.getsize(silk) // 3)
+    return silk, playtime_ms, 24000
+
+def send_voice_item(acct, to_user_id, context_token, text):
+    mp3, playtime_ms, sample_rate = synthesize_mp3(text)
+    try:
+        up = upload_media(acct, to_user_id, mp3, media_type=4)  # VOICE
+    finally:
+        try: os.unlink(mp3)
+        except OSError: pass
+    body = {"msg": {
+        "from_user_id": "", "to_user_id": to_user_id,
+        "client_id": f"muse-bridge-{uuid.uuid4()}",
+        "message_type": 2, "message_state": 2,
+        "item_list": [{"type": 3, "voice_item": {
+            "media": {"encrypt_query_param": up["download_param"],
+                      "aes_key": base64.b64encode(up["aeskey_hex"].encode()).decode(),
+                      "encrypt_type": 1},
+            "encode_type": 6, "bits_per_sample": 16,
+            "sample_rate": sample_rate, "playtime": playtime_ms,
+        }}],
+        "context_token": context_token or None,
+    }}
+    return api_post(acct, "ilink/bot/sendmessage", body, timeout=15)
+
+def send_voice(mid, text):
+    acct = load_account()
+    entries = queue_entries()
+    entry = next((e for e in entries if str(e["id"]) == str(mid)), None)
+    if entry is None:
+        print(f"queue id not found: {mid}"); return 1
+    if entry.get("processed"):
+        print(f"already processed: {mid}"); return 0
+    resp = send_voice_item(acct, entry["from_user_id"],
+                           entry.get("context_token", ""), text)
+    if resp.get("ret") not in (None, 0):
+        print(f"send-voice failed ret={resp.get('ret')} errmsg={resp.get('errmsg','')}"); return 1
+    entry["processed"] = True; entry["replied_at"] = now_iso()
+    entry["reply_text"] = "[语音] " + text
+    atomic_write(QUEUE, "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
+    print(f"sent voice reply for id={mid} server_message_id={resp.get('message_id','')}")
+    return 0
+
+def push_voice(text, with_context=False):
+    acct = load_account()
+    entries = [e for e in queue_entries() if e.get("from_user_id")]
+    if not entries:
+        print("no queue entry to identify the bound user"); return 1
+    entry = entries[-1]
+    token = entry.get("context_token", "") if with_context else ""
+    resp = send_voice_item(acct, entry["from_user_id"], token, text)
+    if resp.get("ret") not in (None, 0):
+        print(f"push-voice failed ret={resp.get('ret')} errmsg={resp.get('errmsg','')}"); return 1
+    try:
+        with open(os.path.join(BRIDGE_DIR, "sent.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": now_iso(), "text": "[语音] " + text},
+                               ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    print(f"pushed voice server_message_id={resp.get('message_id','')}")
+    return 0
+
+def synthesize_mp3_file(text):
+    """Piper TTS -> mp3 file for file_item delivery."""
+    venv_py = os.path.join(BRIDGE_DIR, "tts-venv", "bin", "python")
+    py = venv_py if os.path.exists(venv_py) else sys.executable
+    fd, mp3 = tempfile.mkstemp(suffix=".mp3", prefix="angel-voice-")
+    os.close(fd)
+    p = subprocess.run([py, os.path.join(BRIDGE_DIR, "tts.py"), mp3],
+                       input=text.encode("utf-8"), capture_output=True, timeout=120)
+    if p.returncode != 0:
+        raise RuntimeError(f"tts failed: {p.stderr.decode('utf-8', 'replace')[-300:]}")
+    return mp3
+
+def send_voice_file_item(acct, to_user_id, context_token, text):
+    """Send TTS as an mp3 file attachment (file_item, media_type FILE=3).
+
+    iLink silently drops native bot voice bubbles on some accounts even
+    when sendmessage succeeds (verified 2026-12-12: mp3 encode_type=7 and
+    SILK encode_type=6 voice_items both never arrived, text did). File
+    items follow official plugin send.ts sendFileMessageWeixin exactly:
+    type=4, file_item{media{encrypt_query_param, aes_key=base64(hex),
+    encrypt_type:1}, file_name, len=str(plaintext bytes)}.
+    """
+    mp3 = synthesize_mp3_file(text)
+    try:
+        up = upload_media(acct, to_user_id, mp3, media_type=3)  # FILE
+    finally:
+        try: os.unlink(mp3)
+        except OSError: pass
+    body = {"msg": {
+        "from_user_id": "", "to_user_id": to_user_id,
+        "client_id": f"muse-bridge-{uuid.uuid4()}",
+        "message_type": 2, "message_state": 2,
+        "item_list": [{"type": 4, "file_item": {
+            "media": {"encrypt_query_param": up["download_param"],
+                      "aes_key": base64.b64encode(up["aeskey_hex"].encode()).decode(),
+                      "encrypt_type": 1},
+            "file_name": "Angel语音.mp3",
+            "len": str(up["file_size"]),
+        }}],
+        "context_token": context_token or None,
+    }}
+    return api_post(acct, "ilink/bot/sendmessage", body, timeout=15)
+
+def push_voice_file(text, with_context=False):
+    acct = load_account()
+    entries = [e for e in queue_entries() if e.get("from_user_id")]
+    if not entries:
+        print("no queue entry to identify the bound user"); return 1
+    entry = entries[-1]
+    token = entry.get("context_token", "") if with_context else ""
+    resp = send_voice_file_item(acct, entry["from_user_id"], token, text)
+    if resp.get("ret") not in (None, 0):
+        print(f"push-voice-file failed ret={resp.get('ret')} errmsg={resp.get('errmsg','')}"); return 1
+    try:
+        with open(os.path.join(BRIDGE_DIR, "sent.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"ts": now_iso(), "text": "[语音文件] " + text},
+                               ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    print(f"pushed voice file server_message_id={resp.get('message_id','')}")
+    return 0
+
+def _media_stats():
+    total, count, oldest = 0, 0, None
+    for root, _dirs, files in os.walk(MEDIA_DIR):
+        for name in files:
+            try:
+                st = os.stat(os.path.join(root, name))
+            except OSError:
+                continue
+            total += st.st_size; count += 1
+            oldest = st.st_mtime if oldest is None else min(oldest, st.st_mtime)
+    return total, count, oldest
+
+def health():
+    """One-command self-check (round-2 merge). Exit 0 healthy,
+    1 degraded (backlog/stale), 2 down/auth-stale."""
+    st = load_state(); entries = queue_entries()
+    pid = ""
+    try: pid = open(PIDFILE).read().strip()
+    except Exception: pass
+    alive = bool(pid) and os.path.exists(f"/proc/{pid}")
+    now = datetime.now(timezone.utc)
+    def age(key):
+        v = st.get(key)
+        try:
+            return (now - datetime.fromisoformat(v)).total_seconds() if v else None
+        except Exception:
+            return None
+    pending = [e for e in entries if not e.get("processed")]
+    pending_age = None
+    if pending:
+        try:
+            pending_age = (now - datetime.fromisoformat(
+                pending[0]["ts"])).total_seconds()
+        except Exception:
+            pass
+    media_bytes, media_count, _ = _media_stats()
+    try:
+        unknown = len(json.load(open(UNKNOWN_SENDERS, encoding="utf-8")))
+    except Exception:
+        unknown = 0
+    problems = []
+    if not alive:
+        problems.append("serve not alive")
+    if st.get("status") == "auth_stale":
+        problems.append("auth stale: user must rebind ClawBot")
+    elif st.get("status") != "polling":
+        problems.append(f"state_status={st.get('status')}")
+    if age("last_poll_ok") is None or age("last_poll_ok") > 180:
+        problems.append("last_poll_ok stale")
+    if age("last_session_refresh") is None or age("last_session_refresh") > 420:
+        problems.append("session refresh stale")
+    if pending_age is not None and pending_age > 600:
+        problems.append(f"pending backlog {len(pending)} oldest "
+                        f"{int(pending_age)}s")
+    print(json.dumps({
+        "healthy": not problems, "problems": problems,
+        "serve_alive": alive, "state_status": st.get("status"),
+        "last_poll_ok_age_sec": age("last_poll_ok"),
+        "last_session_refresh_age_sec": age("last_session_refresh"),
+        "last_inbound_at": st.get("last_inbound_at"),
+        "queue_total": len(entries), "queue_pending": len(pending),
+        "pending_oldest_age_sec": pending_age,
+        "media_files": media_count, "media_bytes": media_bytes,
+        "unknown_senders": unknown,
+        "quote_cache_entries": len(_load_quote_cache()["by_id"]),
+    }, ensure_ascii=False, indent=1))
+    if not alive or st.get("status") == "auth_stale":
+        return 2
+    return 1 if problems else 0
+
+def prune_media(max_age_days=30, max_total_mb=500, dry_run=False):
+    """Delete media older than max_age_days, then oldest-first down
+    to max_total_mb. Files referenced by the quote cache are kept."""
+    referenced = {e.get("media_path") for e in
+                  _load_quote_cache()["by_id"].values()
+                  if e.get("media_path")}
+    files = []
+    for root, _dirs, names in os.walk(MEDIA_DIR):
+        for name in names:
+            path = os.path.join(root, name)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            files.append((st.st_mtime, st.st_size, path))
+    files.sort()
+    cutoff = time.time() - max_age_days * 86400
+    total = sum(s for _m, s, _p in files)
+    removed, freed = 0, 0
+    for mtime, size, path in files:
+        if path in referenced:
+            continue
+        if mtime < cutoff or total - freed > max_total_mb << 20:
+            if not dry_run:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    continue
+            removed += 1; freed += size
+    print(json.dumps({"dry_run": dry_run, "removed": removed,
+                      "freed_bytes": freed,
+                      "kept_referenced": len(referenced)},
+                     ensure_ascii=False))
     return 0
 
 def status():
@@ -401,6 +1393,9 @@ def status():
         "account_id": acct["account_id"], "base_url": acct["base_url"],
         "serve_pid": pid or None, "serve_alive": alive,
         "state_status": st.get("status"), "last_poll_ok": st.get("last_poll_ok"),
+        "last_session_refresh": st.get("last_session_refresh"),
+        "last_session_refresh_error": st.get("last_session_refresh_error"),
+        "last_inbound_at": st.get("last_inbound_at"),
         "queue_total": len(entries),
         "queue_unprocessed": sum(1 for e in entries if not e.get("processed")),
     }, ensure_ascii=False, indent=1))
@@ -410,14 +1405,43 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("serve"); sub.add_parser("status")
+    sub.add_parser("health")
+    p = sub.add_parser("prune-media")
+    p.add_argument("--days", type=int, default=30)
+    p.add_argument("--max-mb", type=int, default=500)
+    p.add_argument("--dry-run", action="store_true")
     p = sub.add_parser("send"); p.add_argument("--id", required=True); p.add_argument("--text")
+    p.add_argument("--force", action="store_true",
+                   help="skip pre-send burst re-check")
     p = sub.add_parser("push"); p.add_argument("--text")
     p.add_argument("--with-context", action="store_true",
                    help="one-shot fallback: carry latest inbound context_token")
+    p = sub.add_parser("send-voice"); p.add_argument("--id", required=True); p.add_argument("--text")
+    p = sub.add_parser("push-voice"); p.add_argument("--text")
+    p.add_argument("--with-context", action="store_true")
+    p = sub.add_parser("push-voice-file"); p.add_argument("--text")
+    p.add_argument("--with-context", action="store_true")
+    p = sub.add_parser("send-media"); p.add_argument("--id", required=True)
+    p.add_argument("--file", required=True); p.add_argument("--text", default="")
+    p.add_argument("--force", action="store_true")
+    p = sub.add_parser("push-media"); p.add_argument("--file", required=True)
+    p.add_argument("--text", default="")
+    p.add_argument("--with-context", action="store_true")
     a = ap.parse_args()
     os.makedirs(BRIDGE_DIR, exist_ok=True)
     if a.cmd == "serve": sys.exit(serve())
     if a.cmd == "status": sys.exit(status())
+    if a.cmd == "health": sys.exit(health())
+    if a.cmd == "prune-media":
+        sys.exit(prune_media(a.days, a.max_mb, a.dry_run))
+    if a.cmd == "send-media":
+        sys.exit(send_media(a.id, a.file, a.text or "", force=a.force))
+    if a.cmd == "push-media":
+        sys.exit(push_media(a.file, a.text or "",
+                            with_context=a.with_context))
     text = a.text if a.text is not None else sys.stdin.read()
     if a.cmd == "push": sys.exit(push(text, with_context=a.with_context))
-    sys.exit(send(a.id, text))
+    if a.cmd == "push-voice": sys.exit(push_voice(text, with_context=a.with_context))
+    if a.cmd == "push-voice-file": sys.exit(push_voice_file(text, with_context=a.with_context))
+    if a.cmd == "send-voice": sys.exit(send_voice(a.id, text))
+    sys.exit(send(a.id, text, force=a.force))

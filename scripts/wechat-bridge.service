@@ -7,16 +7,17 @@ StartLimitIntervalSec=0
 Type=notify
 NotifyAccess=main
 WatchdogSec=120
-# Adjust HOME and paths to your Muse environment.
+# Continuous dialogue: no canned acks, no scripted quick replies;
+# Muse herself answers every message.
 Environment=WECHAT_BRIDGE_ACK=0
 Environment=WECHAT_BRIDGE_QUICK=0
-Environment=HOME=/home/your-user
-# If direct access to ilinkai.weixin.qq.com is blocked in your
-# environment, set your egress proxy here:
-#Environment=https_proxy=http://your-proxy:3128
-#Environment=http_proxy=http://your-proxy:3128
-WorkingDirectory=/home/your-user/workspace/wechat-bridge
-ExecStart=/usr/bin/python3 /home/your-user/workspace/wechat-bridge/bridge.py serve
+# If direct egress to ilinkai.weixin.qq.com is blocked in your
+# environment, add your proxy here:
+# Environment=https_proxy=http://<your-proxy>:<port>
+# Environment=http_proxy=http://<your-proxy>:<port>
+Environment=HOME=/home/hatch
+WorkingDirectory=/home/hatch/workspace/wechat-bridge
+ExecStart=/usr/bin/python3 /home/hatch/workspace/wechat-bridge/bridge.py serve
 Restart=always
 RestartSec=5
 TimeoutStopSec=20
