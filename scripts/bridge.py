@@ -173,6 +173,23 @@ def extract_text(msg):
             parts.append("[视频]")
     return "\n".join(p for p in parts if p)
 
+PROCESSED_IDS = os.path.join(BRIDGE_DIR, "processed_ids.jsonl")
+
+def _processed_id_set():
+    # Append-only processed markers pushed back from the Muse side in
+    # Altare-primary mode (replies mark only the local queue). Without
+    # this the remote queue stays "pending" forever: health always
+    # reports backlog, typing refresh loops, watchdog restarts.
+    ids = set()
+    try:
+        for line in open(PROCESSED_IDS, encoding="utf-8"):
+            line = line.strip()
+            if line:
+                ids.add(line)
+    except OSError:
+        pass
+    return ids
+
 def queue_entries():
     out = []
     if os.path.exists(QUEUE):
@@ -181,6 +198,11 @@ def queue_entries():
             if line:
                 try: out.append(json.loads(line))
                 except Exception: pass
+    done = _processed_id_set()
+    if done:
+        for e in out:
+            if str(e.get("id")) in done:
+                e["processed"] = True
     return out
 
 # ---- Quote cache (merged round 2) ----
@@ -472,14 +494,19 @@ def serve():
         log("notifystart ok")
     except Exception as e:
         log(f"notifystart failed: {type(e).__name__}")
-    # Silent-stale guard: the iLink session can go stale server-side while
-    # getupdates keeps returning msgs=0, so polling health alone cannot
-    # detect it (2026-12-12 incident). Proactively renew the session
-    # (notifystop -> notifystart, the same lifecycle a restart performs)
-    # between polls, without waiting for the user to notice.
-    refresh_sec = int(os.environ.get("WECHAT_BRIDGE_REFRESH_SEC", "180"))
+    # Match the official plugin exactly: notifystart once on startup,
+    # notifystop only on shutdown, NO periodic session renewal.
+    # Periodic notifystop->notifystart (then notifystart-only) every
+    # 3 minutes correlated with silent inbound loss on 2026-12-12
+    # evening: refresh ok 19:41 CST, user message 19:42 never arrived
+    # while getupdates kept returning msgs=0. Each notifystart appears
+    # to reset the server-side session/channel binding. Renewal stays
+    # available via WECHAT_BRIDGE_REFRESH_SEC>0 for experiments, but
+    # defaults OFF.
+    refresh_sec = int(os.environ.get("WECHAT_BRIDGE_REFRESH_SEC", "0"))
     last_refresh = time.time()
     last_typing_refresh = 0.0
+    st["session_refresh_sec"] = refresh_sec
     st["last_session_refresh"] = now_iso(); save_state(st)
 
     sd_notify("READY=1")
@@ -493,10 +520,6 @@ def serve():
         if refresh_sec > 0 and time.time() - last_refresh >= refresh_sec:
             last_refresh = time.time()
             try:
-                try:
-                    api_post(acct, "ilink/bot/msg/notifystop", {}, timeout=5)
-                except Exception:
-                    pass
                 api_post(acct, "ilink/bot/msg/notifystart", {}, timeout=10)
                 st["last_session_refresh"] = now_iso()
                 st.pop("last_session_refresh_error", None)
@@ -537,16 +560,23 @@ def serve():
             continue
         failures = 0
         if resp.get("longpolling_timeout_ms"):
-            # Cap at 15s: the egress proxy kills longer idle long-polls
-            # (RemoteDisconnected), losing messages sent meanwhile.
-            next_timeout = min(15, max(5, int(resp["longpolling_timeout_ms"]) / 1000))
+            # Cap default 15s: the local egress proxy kills longer idle
+            # long-polls (RemoteDisconnected). On a direct connection
+            # (Altare) set WECHAT_BRIDGE_POLL_CAP_SEC=35 to follow the
+            # server-directed timeout like the official plugin.
+            cap = float(os.environ.get("WECHAT_BRIDGE_POLL_CAP_SEC", "15"))
+            next_timeout = min(cap, max(5, int(resp["longpolling_timeout_ms"]) / 1000))
         msgs = resp.get("msgs") or []
         if msgs:
             st["last_inbound_at"] = now_iso()
         sd_notify("WATCHDOG=1")
         log(f"poll ok msgs={len(msgs)} took={time.time()-poll_started:.1f}s next_timeout={next_timeout:.0f}s")
         st["status"] = "polling"; st["last_poll_ok"] = now_iso()
-        seen = set(st["seen_ids"])
+        # Also seed from the queue itself: after an Altare->local
+        # fallback the local state may not know ids the remote bridge
+        # already queued/replied to, and the server replays them.
+        # Without this, old messages get queued (and answered) again.
+        seen = set(st["seen_ids"]) | {str(e.get("id")) for e in queue_entries()}
         for msg in resp.get("msgs") or []:
             if msg.get("message_type") == 2:
                 # Bot's own outbound echo: cache for quote restoration,
@@ -1327,7 +1357,11 @@ def health():
         problems.append(f"state_status={st.get('status')}")
     if age("last_poll_ok") is None or age("last_poll_ok") > 180:
         problems.append("last_poll_ok stale")
-    if age("last_session_refresh") is None or age("last_session_refresh") > 420:
+    # Periodic renewal defaults OFF (official-plugin behavior), so a
+    # stale refresh timestamp is only a problem when renewal is on.
+    if int(st.get("session_refresh_sec") or 0) > 0 and (
+            age("last_session_refresh") is None
+            or age("last_session_refresh") > 420):
         problems.append("session refresh stale")
     if pending_age is not None and pending_age > 600:
         problems.append(f"pending backlog {len(pending)} oldest "
