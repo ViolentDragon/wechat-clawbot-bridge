@@ -35,9 +35,8 @@ try:
     def age(key):
         v = st.get(key)
         return (now - datetime.fromisoformat(v)).total_seconds() if v else 1e9
-    ok = (st.get("serve_alive") and st.get("state_status") in ("polling", "starting")
-          and age("last_poll_ok") < 180
-          and not st.get("last_session_refresh_error"))
+    ok = (st.get("serve_alive") and st.get("state_status") in ("polling", "starting", "error")
+          and age("last_poll_ok") < 180)
 except Exception:
     ok = False
 sys.exit(0 if ok else 1)
@@ -68,29 +67,58 @@ sys.exit(0 if ok else 1)
   # fall through to local restore below
 fi
 status="$(python3 "$BRIDGE_DIR/bridge.py" status 2>/dev/null || true)"
-# Healthy means more than alive: polling must be fresh AND the iLink
-# session must have been renewed recently. A stale session returns
-# msgs=0 forever while looking perfectly healthy (2026-12-12 incident),
-# so a missing/old last_session_refresh also triggers a restart.
-if printf '%s' "$status" | python3 -c '
-import json, sys
+# Restart ONLY on the three aligned criteria (2026-12-17): process
+# dead, last_poll_ok stale >180s, queue backlog >600s. A transient
+# error state (single RemoteDisconnected auto-retries in-process), a
+# stale last_session_refresh (periodic renewal is OFF by default), or
+# a recorded refresh error alone NEVER triggers a restart
+# (2026-12-15 false-restart lesson). The check prints which criterion
+# hit, or nothing when healthy.
+reason="$(printf '%s' "$status" | BRIDGE_DIR="$BRIDGE_DIR" python3 -c '
+import json, os, sys, time
 from datetime import datetime, timezone
 try:
     st = json.load(sys.stdin)
-    now = datetime.now(timezone.utc)
-    def age(key):
-        v = st.get(key)
-        return (now - datetime.fromisoformat(v)).total_seconds() if v else 1e9
-    ok = (st.get("serve_alive") and st.get("state_status") in ("polling", "starting")
-          and age("last_poll_ok") < 180
-          and not st.get("last_session_refresh_error"))
 except Exception:
-    ok = False
-sys.exit(0 if ok else 1)
-'; then
+    print("status unreadable"); sys.exit(0)
+now = datetime.now(timezone.utc)
+def age(key):
+    v = st.get(key)
+    try:
+        return (now - datetime.fromisoformat(v)).total_seconds() if v else 1e9
+    except Exception:
+        return 1e9
+if not st.get("serve_alive"):
+    print("process dead"); sys.exit(0)
+# Startup grace: a fresh pidfile (<180s) means serve just (re)started
+# and its first successful poll may not have landed yet.
+try:
+    pid_age = time.time() - os.path.getmtime(
+        os.path.join(os.environ["BRIDGE_DIR"], "bridge.pid"))
+except Exception:
+    pid_age = 1e9
+if age("last_poll_ok") >= 180 and pid_age >= 180:
+    print("last_poll_ok stale >180s"); sys.exit(0)
+try:
+    with open(os.path.join(os.environ["BRIDGE_DIR"], "queue.jsonl"),
+              encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            e = json.loads(line)
+            if not e.get("processed"):
+                ts = e.get("ts")
+                if ts and (now - datetime.fromisoformat(ts)).total_seconds() > 600:
+                    print("queue backlog >600s")
+                break
+except Exception:
+    pass
+')"
+if [ -z "$reason" ]; then
   exit 0
 fi
-echo "bridge unhealthy or session stale; restarting"
+echo "bridge unhealthy ($reason); restarting"
 if tail -20 "$BRIDGE_DIR/bridge.log" 2>/dev/null | grep -q 'errcode.*-14'; then
   echo "bot token expired (errcode -14); user must rebind ClawBot"
   exit 2
