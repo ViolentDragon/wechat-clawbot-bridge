@@ -120,18 +120,46 @@ def load_state():
 def save_state(st):
     atomic_write(STATE, json.dumps(st, ensure_ascii=False, indent=1))
 
-def load_account():
+def _account_candidates():
+    """Bound account ids, newest binding first.
+
+    Rebinding ClawBot creates a NEW account record and invalidates the
+    old token, but accounts.json order is not guaranteed to put the
+    new one first (2026-12-23 incident: bridge kept reading ids[0],
+    the stale account, and crash-looped on errcode -14). The account
+    file's mtime is the binding time, so newest file wins.
+    """
     ids = json.load(open(os.path.join(ACCOUNTS_DIR, "accounts.json"), encoding="utf-8"))
-    if not ids:
-        raise SystemExit("no bound WeChat account; user must rebind ClawBot")
-    account_id = ids[0]
-    data = json.load(open(os.path.join(ACCOUNTS_DIR, "accounts", f"{account_id}.json"), encoding="utf-8"))
+    def mtime(account_id):
+        try:
+            return os.path.getmtime(os.path.join(
+                ACCOUNTS_DIR, "accounts", f"{account_id}.json"))
+        except OSError:
+            return 0
+    return sorted(ids, key=mtime, reverse=True)
+
+def _read_account(account_id):
+    data = json.load(open(os.path.join(
+        ACCOUNTS_DIR, "accounts", f"{account_id}.json"), encoding="utf-8"))
     return {
         "account_id": account_id,
         "token": data.get("token", ""),
         "base_url": (data.get("baseUrl") or "https://ilinkai.weixin.qq.com").rstrip("/"),
         "user_id": data.get("userId", ""),
     }
+
+def load_account(exclude=()):
+    """Newest bound account (skipping excluded ids) with a token."""
+    for account_id in _account_candidates():
+        if account_id in exclude:
+            continue
+        try:
+            acct = _read_account(account_id)
+        except Exception:
+            continue
+        if acct["token"]:
+            return acct
+    raise SystemExit("no bound WeChat account; user must rebind ClawBot")
 
 def client_version():
     p = [int(x) for x in PLUGIN_VERSION.split(".")]
@@ -470,6 +498,11 @@ def serve():
         return 0
     acct = load_account()
     st = load_state()
+    if st.get("account_id") not in (None, acct["account_id"]):
+        # Cursor belongs to the previous binding; replaying it against
+        # the new account loses/duplicates messages. Start fresh.
+        log(f"account changed {st.get('account_id')} -> {acct['account_id']}; resetting cursor")
+        st["get_updates_buf"] = ""
     if not st.get("get_updates_buf"):
         # Seed cursor from plugin's saved sync buf so already-consumed
         # messages are not replayed.
@@ -511,12 +544,49 @@ def serve():
 
     sd_notify("READY=1")
     failures = 0
+    # Accounts that already returned errcode -14 in this run; never
+    # switch back to them (avoids ping-pong between two stale tokens).
+    stale_accounts = set()
+    last_account_check = time.time()
+
+    def switch_account(new_acct, reason):
+        nonlocal acct
+        log(f"switching account {acct['account_id']} -> "
+            f"{new_acct['account_id']} ({reason})")
+        acct = new_acct
+        st["get_updates_buf"] = ""
+        sync = os.path.join(ACCOUNTS_DIR, "accounts",
+                            f"{acct['account_id']}.sync.json")
+        try:
+            st["get_updates_buf"] = json.load(
+                open(sync, encoding="utf-8")).get("get_updates_buf", "")
+        except Exception:
+            pass
+        st["account_id"] = acct["account_id"]
+        st["status"] = "starting"
+        save_state(st)
+        try:
+            api_post(acct, "ilink/bot/msg/notifystart", {}, timeout=10)
+            log("notifystart ok (after account switch)")
+        except Exception as e:
+            log(f"notifystart failed after switch: {type(e).__name__}")
     # Follow the official plugin: server-directed long-poll timeout
     # (resp.longpolling_timeout_ms), default 35s. Client-side timeout
     # is a normal empty poll, not a failure.
     next_timeout = 15
     log(f"serve started account={acct['account_id']}")
     while not stopping["flag"]:
+        # Rebind while running: a newer account record appearing on
+        # disk wins immediately, without waiting for the old token to
+        # go stale. Checked at most every 10s (one stat per account).
+        if time.time() - last_account_check >= 10:
+            last_account_check = time.time()
+            try:
+                newest = load_account(exclude=stale_accounts)
+            except SystemExit:
+                newest = None
+            if newest and newest["account_id"] != acct["account_id"]:
+                switch_account(newest, "newer binding detected")
         if refresh_sec > 0 and time.time() - last_refresh >= refresh_sec:
             last_refresh = time.time()
             try:
@@ -548,6 +618,19 @@ def serve():
         ret, errcode = resp.get("ret"), resp.get("errcode")
         if (ret not in (None, 0)) or (errcode not in (None, 0)):
             if ret == STALE_TOKEN_ERRCODE or errcode == STALE_TOKEN_ERRCODE:
+                # Token stale: if another bound account exists (e.g.
+                # user just rebound), switch to the newest remaining
+                # one instead of dying. Only give up when every bound
+                # account is stale.
+                stale_accounts.add(acct["account_id"])
+                try:
+                    nxt = load_account(exclude=stale_accounts)
+                except SystemExit:
+                    nxt = None
+                if nxt is not None:
+                    switch_account(nxt, "errcode -14 on previous account")
+                    failures = 0
+                    continue
                 log("AUTH STALE (errcode -14): bot token expired, user must rebind ClawBot")
                 st["status"] = "auth_stale"; save_state(st)
                 return 3
