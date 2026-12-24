@@ -120,6 +120,132 @@ def load_state():
 def save_state(st):
     atomic_write(STATE, json.dumps(st, ensure_ascii=False, indent=1))
 
+# ---- Proactive-push rate-limit watchdog (2026-12-24, user request) ----
+# iLink throttles proactive pushes (ret=-2 prepare failed) after a
+# quota of sends; every further attempt while throttled just fails
+# again and keeps the account hot. This guard records the throttle
+# in ratelimit.json and enforces a cooldown on PROACTIVE paths only
+# (push / push-media / push-voice / push-voice-file). Replies to
+# inbound user messages (send / send-media / send-voice, ack, quick
+# reply) are never gated.
+# Policy: first ret=-2 -> 2h cooldown; each failed probe doubles it
+# (4h, 8h, cap 12h). During cooldown proactive attempts are skipped
+# locally (exit 4, RATELIMIT_COOLDOWN) without touching iLink. When
+# the cooldown expires exactly one probe push is allowed; success
+# enters 1h probation (one more spaced push), then normal rhythm;
+# failure re-enters a longer cooldown.
+RATELIMIT_FILE = os.path.join(BRIDGE_DIR, "ratelimit.json")
+RL_BASE_SEC = float(os.environ.get("WECHAT_BRIDGE_RL_BASE_SEC", "7200"))
+RL_CAP_SEC = float(os.environ.get("WECHAT_BRIDGE_RL_CAP_SEC", "43200"))
+RL_PROBATION_SEC = float(os.environ.get("WECHAT_BRIDGE_RL_PROBATION_SEC", "3600"))
+RL_EXIT_COOLDOWN = 4
+
+def _rl_load():
+    try:
+        return json.load(open(RATELIMIT_FILE, encoding="utf-8"))
+    except Exception:
+        return {"phase": "normal", "level": 0}
+
+def _rl_save(st):
+    atomic_write(RATELIMIT_FILE, json.dumps(st, ensure_ascii=False, indent=1))
+
+def _rl_lock():
+    fd = os.open(RATELIMIT_FILE + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+def rl_guard():
+    """Gate one proactive attempt. Returns 0 to proceed, or
+    RL_EXIT_COOLDOWN when skipped (message already printed)."""
+    fd = _rl_lock()
+    try:
+        st = _rl_load(); now = time.time(); phase = st.get("phase", "normal")
+        if phase == "cooldown" and now < float(st.get("cooldown_until") or 0):
+            st["total_skipped"] = int(st.get("total_skipped") or 0) + 1
+            _rl_save(st)
+            until = datetime.fromtimestamp(st["cooldown_until"], timezone.utc).isoformat()
+            print(f"RATELIMIT_COOLDOWN until={until} "
+                  f"remaining_sec={int(st['cooldown_until'] - now)} "
+                  f"level={st.get('level', 0)}: proactive push skipped, "
+                  f"replies unaffected")
+            return RL_EXIT_COOLDOWN
+        if phase == "cooldown":  # expired: this attempt is the probe
+            st["phase"] = "probe"; st["probe_started_at"] = now
+            _rl_save(st)
+            print("RATELIMIT_PROBE: cooldown expired, one probe push allowed")
+            return 0
+        if phase in ("probe", "probation_probe") and \
+                now - float(st.get("probe_started_at") or 0) < 180:
+            print("RATELIMIT_COOLDOWN probe already in flight: skipped")
+            return RL_EXIT_COOLDOWN
+        if phase == "probation" and now < float(st.get("next_allowed_at") or 0):
+            st["total_skipped"] = int(st.get("total_skipped") or 0) + 1
+            _rl_save(st)
+            print(f"RATELIMIT_COOLDOWN probation "
+                  f"remaining_sec={int(st['next_allowed_at'] - now)}: "
+                  f"proactive push skipped, replies unaffected")
+            return RL_EXIT_COOLDOWN
+        if phase == "probation":
+            st["phase"] = "probation_probe"; st["probe_started_at"] = now
+            _rl_save(st)
+        return 0
+    finally:
+        os.close(fd)
+
+def rl_record(resp):
+    """Record the outcome of a proactive attempt."""
+    ret = (resp or {}).get("ret")
+    fd = _rl_lock()
+    try:
+        st = _rl_load(); now = time.time(); phase = st.get("phase", "normal")
+        if ret == -2:
+            level = int(st.get("level") or 0) + 1
+            dur = min(RL_BASE_SEC * (2 ** (level - 1)), RL_CAP_SEC)
+            st.update({"phase": "cooldown", "level": level,
+                       "limited_at": now, "cooldown_until": now + dur,
+                       "total_limited": int(st.get("total_limited") or 0) + 1})
+            _rl_save(st)
+            log(f"ratelimit: ret=-2, cooldown {int(dur)}s level={level}")
+        elif ret in (None, 0):
+            st["last_push_ok_at"] = now
+            if phase == "probe":
+                st.update({"phase": "probation", "recovered_at": now,
+                           "next_allowed_at": now + RL_PROBATION_SEC})
+                log("ratelimit: probe ok, probation "
+                    f"{int(RL_PROBATION_SEC)}s before next proactive push")
+            elif phase == "probation_probe":
+                st.update({"phase": "normal", "level": 0,
+                           "recovered_at": now})
+                log("ratelimit: probation ok, normal rhythm restored")
+            _rl_save(st)
+        elif phase in ("probe", "probation_probe"):
+            # Non-throttle failure: do not extend cooldown, allow the
+            # next scheduled round to probe again.
+            st["phase"] = "cooldown" if phase == "probe" else "probation"
+            if phase == "probe":
+                st["cooldown_until"] = now
+            _rl_save(st)
+    finally:
+        os.close(fd)
+
+def ratelimit_status():
+    st = _rl_load(); now = time.time()
+    out = dict(st)
+    out["cooldown_remaining_sec"] = max(
+        0, int(float(st.get("cooldown_until") or 0) - now)) \
+        if st.get("phase") == "cooldown" else 0
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+    return 0
+
+def ratelimit_reset():
+    fd = _rl_lock()
+    try:
+        _rl_save({"phase": "normal", "level": 0})
+    finally:
+        os.close(fd)
+    print("ratelimit state reset to normal")
+    return 0
+
 def _account_candidates():
     """Bound account ids, newest binding first.
 
@@ -838,6 +964,9 @@ def push(text, with_context=False):
     if err:
         print(f"{err}: refusing to send empty or flag-like text")
         return 1
+    _rl = rl_guard()
+    if _rl:
+        return _rl
     acct = load_account()
     entries = [e for e in queue_entries() if e.get("from_user_id")]
     if not entries:
@@ -846,6 +975,7 @@ def push(text, with_context=False):
     token = entry.get("context_token", "") if with_context else ""
     resp = send_text(acct, entry["from_user_id"], token, text, timeout=15)
     if resp.get("ret") not in (None, 0):
+        rl_record(resp)
         print(f"push failed ret={resp.get('ret')} errmsg={resp.get('errmsg','')}"); return 1
     # Anti-repeat ledger for proactive messages: hourly/daily pushes
     # must not reuse a topic, opening, or question already sent.
@@ -859,6 +989,7 @@ def push(text, with_context=False):
         quote_cache_upsert({str(resp["message_id"]): {
             "text": text, "kind": "text", "from": "bot",
             "at": int(time.time())}})
+    rl_record(resp)
     print(f"pushed server_message_id={resp.get('message_id','')}")
     return 0
 
@@ -1222,6 +1353,9 @@ def send_media(mid, file_path, caption="", force=False):
     return 0
 
 def push_media(file_path, caption="", with_context=False):
+    _rl = rl_guard()
+    if _rl:
+        return _rl
     acct = load_account()
     entries = [e for e in queue_entries() if e.get("from_user_id")]
     if not entries:
@@ -1231,6 +1365,7 @@ def push_media(file_path, caption="", with_context=False):
     resp = send_media_item(acct, entry["from_user_id"], token,
                            file_path, caption)
     if resp.get("ret") not in (None, 0):
+        rl_record(resp)
         print(f"push-media failed ret={resp.get('ret')} "
               f"errmsg={resp.get('errmsg','')}"); return 1
     try:
@@ -1243,6 +1378,7 @@ def push_media(file_path, caption="", with_context=False):
                 ensure_ascii=False) + "\n")
     except OSError:
         pass
+    rl_record(resp)
     print(f"pushed media server_message_id={resp.get('message_id','')}")
     return 0
 
@@ -1311,6 +1447,9 @@ def send_voice(mid, text):
     return 0
 
 def push_voice(text, with_context=False):
+    _rl = rl_guard()
+    if _rl:
+        return _rl
     acct = load_account()
     entries = [e for e in queue_entries() if e.get("from_user_id")]
     if not entries:
@@ -1319,6 +1458,7 @@ def push_voice(text, with_context=False):
     token = entry.get("context_token", "") if with_context else ""
     resp = send_voice_item(acct, entry["from_user_id"], token, text)
     if resp.get("ret") not in (None, 0):
+        rl_record(resp)
         print(f"push-voice failed ret={resp.get('ret')} errmsg={resp.get('errmsg','')}"); return 1
     try:
         with open(os.path.join(BRIDGE_DIR, "sent.jsonl"), "a", encoding="utf-8") as f:
@@ -1326,6 +1466,7 @@ def push_voice(text, with_context=False):
                                ensure_ascii=False) + "\n")
     except OSError:
         pass
+    rl_record(resp)
     print(f"pushed voice server_message_id={resp.get('message_id','')}")
     return 0
 
@@ -1373,6 +1514,9 @@ def send_voice_file_item(acct, to_user_id, context_token, text):
     return api_post(acct, "ilink/bot/sendmessage", body, timeout=15)
 
 def push_voice_file(text, with_context=False):
+    _rl = rl_guard()
+    if _rl:
+        return _rl
     acct = load_account()
     entries = [e for e in queue_entries() if e.get("from_user_id")]
     if not entries:
@@ -1381,6 +1525,7 @@ def push_voice_file(text, with_context=False):
     token = entry.get("context_token", "") if with_context else ""
     resp = send_voice_file_item(acct, entry["from_user_id"], token, text)
     if resp.get("ret") not in (None, 0):
+        rl_record(resp)
         print(f"push-voice-file failed ret={resp.get('ret')} errmsg={resp.get('errmsg','')}"); return 1
     try:
         with open(os.path.join(BRIDGE_DIR, "sent.jsonl"), "a", encoding="utf-8") as f:
@@ -1388,6 +1533,7 @@ def push_voice_file(text, with_context=False):
                                ensure_ascii=False) + "\n")
     except OSError:
         pass
+    rl_record(resp)
     print(f"pushed voice file server_message_id={resp.get('message_id','')}")
     return 0
 
@@ -1515,6 +1661,8 @@ def status():
         "last_inbound_at": st.get("last_inbound_at"),
         "queue_total": len(entries),
         "queue_unprocessed": sum(1 for e in entries if not e.get("processed")),
+        "ratelimit_phase": _rl_load().get("phase", "normal"),
+        "ratelimit_level": _rl_load().get("level", 0),
     }, ensure_ascii=False, indent=1))
     return 0
 
@@ -1523,6 +1671,8 @@ if __name__ == "__main__":
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("serve"); sub.add_parser("status")
     sub.add_parser("health")
+    sub.add_parser("ratelimit-status")
+    sub.add_parser("ratelimit-reset")
     p = sub.add_parser("prune-media")
     p.add_argument("--days", type=int, default=30)
     p.add_argument("--max-mb", type=int, default=500)
@@ -1548,6 +1698,8 @@ if __name__ == "__main__":
     os.makedirs(BRIDGE_DIR, exist_ok=True)
     if a.cmd == "serve": sys.exit(serve())
     if a.cmd == "status": sys.exit(status())
+    if a.cmd == "ratelimit-status": sys.exit(ratelimit_status())
+    if a.cmd == "ratelimit-reset": sys.exit(ratelimit_reset())
     if a.cmd == "health": sys.exit(health())
     if a.cmd == "prune-media":
         sys.exit(prune_media(a.days, a.max_mb, a.dry_run))
