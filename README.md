@@ -58,6 +58,7 @@
 ## 可靠性修复（2026-12-11）
 
 - **限流看门狗（2026-12-24）**：主动推送被限流（`ret=-2`）后自动进入冷却，状态存 `ratelimit.json`。首次冷却 2 小时，探活失败翻倍（4/8 小时，上限 12 小时）；冷却期内 `push`/`push-media`/`push-voice`/`push-voice-file` 本地跳过（退出码 4，打印 `RATELIMIT_COOLDOWN`），不碰 iLink，主动轮次 hook 整轮跳过。冷却结束只放一条探活推送，成功后进入 1 小时观察期（再隔一条），都成功才恢复正常节奏；失败延长冷却。回复用户消息（`send` 等）永不受限流守卫影响。`bridge.py ratelimit-status` 看状态，`ratelimit-reset` 手动清零；冷却只是信息项，不触发 watchdog 重启。自动唤起：`scripts/hook-ratelimit-recovery.sh` 每 5 分钟查一次冷却状态，白天（10:00–22:59）冷却/观察期一到期就自动唤起探活、只试发一条，成功自动恢复全部主动轮次，失败自动延长冷却下次再试，全程无需用户操作。
+- **配额看门狗（2026-12-24）**：iLink 主动推送有硬配额——用户发一条后 24 小时内最多约 10 条（含回复），用完 `ret=-2`，用户再发一条重置；上下文窗口约 15–30 分钟过期。桥接计数自上次入站以来的每个出站气泡（回复/ack/快回/主动/媒体/语音都算），状态与冷却同存 `ratelimit.json`。`push`/`push-media`/`push-voice`/`push-voice-file` 支持 `--priority low|normal|high`：剩余 ≤2 时 low（陪伴轮）延后、剩余 ≤1 时 normal 延后、high 可用保留额，上下文过期时 low 直接延后；延后内容排队积压（退出码 5 `QUOTA_DEFERRED`，冷却退出码 4 同样排队），不丢弃。用户新消息入站即重置配额并清除冷却，积压内容随即合并成至多 2 条补发（重要优先，低优先 6 小时过期、normal 24 小时、high 72 小时）。主动轮次每两小时一轮、每轮恰好 2 条、所有内容融合进这 2 条（每轮计 2 格配额）；单条超 2000 字拒绝（退出码 6）防分片爆气泡。`ratelimit-status` 显示配额剩余/上下文年龄/积压数，`ratelimit-reset` 清冷却与计数但保留积压。
 - 主动推送（`bridge.py push`）不再带 `context_token`：复用同一入站凭证约 9 次后会返回 `ret=-2 prepare failed` 被限流；不带凭证可连续发送。回复具体消息（`send`）仍带该消息的凭证。
 - 长轮询按服务器下发的 `longpolling_timeout_ms` 节奏（官方插件一致），客户端超时视为正常空轮询。
 - 消息先入队再推进 `get_updates_buf` 游标，崩溃重放不丢消息。

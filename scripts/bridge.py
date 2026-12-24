@@ -127,18 +127,45 @@ def save_state(st):
 # in ratelimit.json and enforces a cooldown on PROACTIVE paths only
 # (push / push-media / push-voice / push-voice-file). Replies to
 # inbound user messages (send / send-media / send-voice, ack, quick
-# reply) are never gated.
+# reply) are never gated, but they DO count against the quota.
 # Policy: first ret=-2 -> 2h cooldown; each failed probe doubles it
 # (4h, 8h, cap 12h). During cooldown proactive attempts are skipped
 # locally (exit 4, RATELIMIT_COOLDOWN) without touching iLink. When
 # the cooldown expires exactly one probe push is allowed; success
 # enters 1h probation (one more spaced push), then normal rhythm;
 # failure re-enters a longer cooldown.
+#
+# Quota model (2026-12-24, community-verified iLink behavior): after
+# the user sends one message, the bot may send at most ~10 messages
+# in 24h (replies included); exhausted quota returns ret=-2 until
+# the user sends another message, which resets the quota. The
+# context window also expires ~15-30 min after the last inbound.
+# So the guard counts every outbound bubble since the last inbound,
+# defers low-priority proactive rounds when <=2 remain (reserving
+# them for important notices / replies), defers normal rounds when
+# <=1 remains, and queues deferred content as pending instead of
+# dropping it. A new inbound resets the counter AND the cooldown,
+# then flushes pending content merged into at most 2 messages.
+# Rounds run every two hours and send exactly 2 messages with all
+# content fused into those two (user rule 2026-12-24); each counts
+# 1 against the quota, and a proactive text over one bubble
+# (CHUNK_SIZE chars) is refused so a round can never burst into
+# extra bubbles.
 RATELIMIT_FILE = os.path.join(BRIDGE_DIR, "ratelimit.json")
 RL_BASE_SEC = float(os.environ.get("WECHAT_BRIDGE_RL_BASE_SEC", "7200"))
 RL_CAP_SEC = float(os.environ.get("WECHAT_BRIDGE_RL_CAP_SEC", "43200"))
 RL_PROBATION_SEC = float(os.environ.get("WECHAT_BRIDGE_RL_PROBATION_SEC", "3600"))
 RL_EXIT_COOLDOWN = 4
+QUOTA_LIMIT = int(os.environ.get("WECHAT_BRIDGE_QUOTA_LIMIT", "10"))
+QUOTA_RESERVE = int(os.environ.get("WECHAT_BRIDGE_QUOTA_RESERVE", "2"))
+QUOTA_CONTEXT_SEC = float(os.environ.get("WECHAT_BRIDGE_QUOTA_CONTEXT_SEC", "1800"))
+QUOTA_EXIT_DEFERRED = 5
+QUOTA_EXIT_TOO_LONG = 6
+# Deferred pending content expires so stale companion chat is not
+# dumped on the user days later; important notices live longer.
+PENDING_TTL_SEC = {"low": 6 * 3600, "normal": 24 * 3600, "high": 72 * 3600}
+PENDING_CAP = 20
+PRIORITY_RANK = {"low": 0, "normal": 1, "high": 2}
 
 def _rl_load():
     try:
@@ -153,6 +180,245 @@ def _rl_lock():
     fd = os.open(RATELIMIT_FILE + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
     fcntl.flock(fd, fcntl.LOCK_EX)
     return fd
+
+def _quota(st):
+    """Quota sub-state, seeded once from state.json's last inbound."""
+    q = st.get("quota")
+    if not isinstance(q, dict):
+        q = {"sent_in_window": 0, "window_started_at": None,
+             "last_inbound_at": None, "total_counted": 0}
+        try:
+            v = load_state().get("last_inbound_at")
+            if v:
+                ts = datetime.fromisoformat(v).timestamp()
+                q["last_inbound_at"] = ts
+                q["window_started_at"] = ts
+        except Exception:
+            pass
+        st["quota"] = q
+    st.setdefault("pending", [])
+    return q
+
+def _quota_remaining(st):
+    return QUOTA_LIMIT - int(_quota(st).get("sent_in_window") or 0)
+
+def _pending_prune(st, now):
+    kept = []
+    for item in st.get("pending") or []:
+        ttl = PENDING_TTL_SEC.get(item.get("priority", "normal"), 86400)
+        if now - float(item.get("ts") or 0) <= ttl:
+            kept.append(item)
+    st["pending"] = kept
+    return kept
+
+def _pending_add_locked(st, item, now):
+    """Queue deferred proactive content (caller holds the lock).
+    Dedupes identical items; caps the queue dropping oldest low
+    priority first so important notices survive."""
+    _pending_prune(st, now)
+    item = dict(item); item.setdefault("ts", now)
+    item.setdefault("priority", "normal")
+    key = (item.get("kind", "text"), item.get("text", ""),
+           item.get("file", ""))
+    for old in st["pending"]:
+        if (old.get("kind", "text"), old.get("text", ""),
+                old.get("file", "")) == key:
+            return len(st["pending"])
+    st["pending"].append(item)
+    while len(st["pending"]) > PENDING_CAP:
+        lows = [i for i, p in enumerate(st["pending"])
+                if p.get("priority") == "low"]
+        st["pending"].pop(lows[0] if lows else 0)
+    return len(st["pending"])
+
+def quota_count(n=1):
+    """Count n successfully sent outbound bubbles (any path)."""
+    fd = _rl_lock()
+    try:
+        st = _rl_load(); q = _quota(st)
+        q["sent_in_window"] = int(q.get("sent_in_window") or 0) + n
+        q["total_counted"] = int(q.get("total_counted") or 0) + n
+        _rl_save(st)
+    finally:
+        os.close(fd)
+
+def quota_on_inbound(ts=None):
+    """User sent a message: quota resets and any throttle cooldown
+    clears (ret=-2 was quota exhaustion; a fresh inbound is the
+    documented reset). Returns pending count awaiting flush."""
+    ts = ts or time.time()
+    fd = _rl_lock()
+    try:
+        st = _rl_load(); q = _quota(st)
+        q.update({"sent_in_window": 0, "window_started_at": ts,
+                  "last_inbound_at": ts})
+        if st.get("phase") not in (None, "normal"):
+            log(f"ratelimit: inbound reset clears phase={st.get('phase')}")
+        st.update({"phase": "normal", "level": 0})
+        pending = _pending_prune(st, ts)
+        _rl_save(st)
+        return len(pending)
+    finally:
+        os.close(fd)
+
+def quota_block_reason(priority, now=None):
+    """Why a proactive attempt must defer, or None to proceed."""
+    now = now or time.time()
+    fd = _rl_lock()
+    try:
+        st = _rl_load(); q = _quota(st)
+        remaining = _quota_remaining(st)
+        last_in = q.get("last_inbound_at")
+        context_age = now - float(last_in) if last_in else None
+        if priority == "low" and context_age is not None \
+                and context_age > QUOTA_CONTEXT_SEC:
+            return (f"context_expired age_sec={int(context_age)} "
+                    f"remaining={remaining}")
+        if priority == "low" and remaining <= QUOTA_RESERVE:
+            return f"quota_low remaining={remaining} reserve={QUOTA_RESERVE}"
+        if priority == "normal" and remaining <= 1:
+            return f"quota_low remaining={remaining} reserve=1"
+        if remaining <= 0:
+            return f"quota_exhausted remaining={remaining}"
+        return None
+    finally:
+        os.close(fd)
+
+def proactive_gate(priority, pending_item):
+    """Gate one proactive attempt: quota first (so a deferred round
+    never consumes the single cooldown probe), then cooldown.
+    Blocked content is queued as pending, never dropped.
+    Returns 0 to proceed or an exit code when deferred."""
+    reason = quota_block_reason(priority)
+    if reason:
+        fd = _rl_lock()
+        try:
+            st = _rl_load(); _quota(st)
+            n = _pending_add_locked(st, pending_item, time.time())
+            _rl_save(st)
+        finally:
+            os.close(fd)
+        print(f"QUOTA_DEFERRED {reason} priority={priority} "
+              f"pending={n}: queued, will flush merged (<=2 messages) "
+              f"after the user's next message; replies unaffected")
+        return QUOTA_EXIT_DEFERRED
+    rc = rl_guard()
+    if rc:
+        fd = _rl_lock()
+        try:
+            st = _rl_load(); _quota(st)
+            _pending_add_locked(st, pending_item, time.time())
+            _rl_save(st)
+        finally:
+            os.close(fd)
+    return rc
+
+def _claim_pending():
+    fd = _rl_lock()
+    try:
+        st = _rl_load(); _quota(st)
+        items = _pending_prune(st, time.time())
+        st["pending"] = []
+        _rl_save(st)
+        return items
+    finally:
+        os.close(fd)
+
+def _requeue_pending(items):
+    if not items:
+        return
+    fd = _rl_lock()
+    try:
+        st = _rl_load(); _quota(st)
+        for item in items:
+            _pending_add_locked(st, item, float(item.get("ts") or time.time()))
+        _rl_save(st)
+    finally:
+        os.close(fd)
+
+def flush_pending(acct, to_user_id, context_token, reason):
+    """Deliver deferred proactive content: text items merged into
+    at most 2 messages (round rule), media/voice items sent singly
+    while quota allows. Anything unsent goes back to pending."""
+    items = _claim_pending()
+    if not items:
+        return 0
+    items.sort(key=lambda p: (-PRIORITY_RANK.get(p.get("priority", "normal"), 1),
+                              float(p.get("ts") or 0)))
+    texts = [p for p in items if p.get("kind", "text") == "text"]
+    others = [p for p in items if p.get("kind", "text") != "text"]
+    sent = 0
+    # Merge texts into <=2 bubbles of <=CHUNK_SIZE chars each,
+    # highest priority first; overflow stays pending.
+    bubbles, cur, used = [], "", []
+    for p in texts:
+        piece = (p.get("text") or "").strip()
+        if not piece:
+            continue
+        if len(piece) > CHUNK_SIZE:
+            piece = piece[:CHUNK_SIZE - 1] + "…"
+        if cur and len(cur) + 2 + len(piece) > CHUNK_SIZE:
+            bubbles.append(cur); cur = ""
+            if len(bubbles) == 2:
+                break
+        cur = f"{cur}\n\n{piece}" if cur else piece
+        used.append(p)
+    if cur and len(bubbles) < 2:
+        bubbles.append(cur)
+    leftover = [p for p in texts if p not in used]
+    for i, bubble in enumerate(bubbles):
+        resp = send_text(acct, to_user_id, context_token, bubble,
+                         timeout=15)
+        if resp.get("ret") not in (None, 0):
+            rl_record(resp)
+            _requeue_pending(leftover + others)
+            log(f"pending flush ({reason}) stopped ret={resp.get('ret')}")
+            return sent
+        sent += 1
+    for p in others:
+        if quota_block_reason(p.get("priority", "normal")):
+            leftover.append(p); continue
+        try:
+            if p.get("kind") == "media":
+                resp = send_media_item(acct, to_user_id, context_token,
+                                       p.get("file", ""),
+                                       p.get("text", ""))
+            elif p.get("kind") == "voice":
+                resp = send_voice_item(acct, to_user_id, context_token,
+                                       p.get("text", ""))
+            else:
+                resp = send_voice_file_item(acct, to_user_id,
+                                            context_token,
+                                            p.get("text", ""))
+        except Exception as e:
+            log(f"pending flush ({reason}) {p.get('kind')} failed: "
+                f"{type(e).__name__}")
+            leftover.append(p); continue
+        if resp.get("ret") not in (None, 0):
+            rl_record(resp); leftover.append(p)
+        else:
+            sent += 1
+    _requeue_pending(leftover)
+    if sent:
+        log(f"pending flush ({reason}): sent={sent} "
+            f"leftover={len(leftover)}")
+    return sent
+
+def maybe_flush_pending(acct, to_user_id, context_token, reason):
+    """After a successful proactive push, flush pending only when
+    quota is comfortably above the reserve, so the flush itself
+    never eats the last reserved messages."""
+    fd = _rl_lock()
+    try:
+        st = _rl_load(); _quota(st)
+        has = bool(_pending_prune(st, time.time()))
+        remaining = _quota_remaining(st)
+        _rl_save(st)
+    finally:
+        os.close(fd)
+    if has and remaining > QUOTA_RESERVE + 1:
+        return flush_pending(acct, to_user_id, context_token, reason)
+    return 0
 
 def rl_guard():
     """Gate one proactive attempt. Returns 0 to proceed, or
@@ -204,6 +470,16 @@ def rl_record(resp):
             st.update({"phase": "cooldown", "level": level,
                        "limited_at": now, "cooldown_until": now + dur,
                        "total_limited": int(st.get("total_limited") or 0) + 1})
+            # ret=-2 with a fresh context window means the ~10-send
+            # quota is exhausted: mark it so later rounds defer
+            # locally instead of probing. With an expired context
+            # the cause may be the window, not quota, so only the
+            # cooldown applies. Either way a user inbound resets.
+            q = _quota(st)
+            last_in = q.get("last_inbound_at")
+            if last_in and now - float(last_in) <= QUOTA_CONTEXT_SEC:
+                q["sent_in_window"] = max(
+                    int(q.get("sent_in_window") or 0), QUOTA_LIMIT)
             _rl_save(st)
             log(f"ratelimit: ret=-2, cooldown {int(dur)}s level={level}")
         elif ret in (None, 0):
@@ -231,6 +507,15 @@ def rl_record(resp):
 def ratelimit_status():
     st = _rl_load(); now = time.time()
     out = dict(st)
+    q = _quota(st)
+    out["quota"] = dict(q)
+    out["quota_limit"] = QUOTA_LIMIT
+    out["quota_remaining"] = _quota_remaining(st)
+    out["quota_reserve"] = QUOTA_RESERVE
+    last_in = q.get("last_inbound_at")
+    out["context_age_sec"] = int(now - float(last_in)) if last_in else None
+    out["pending_count"] = len(_pending_prune(st, now))
+    out.pop("pending", None)  # content stays out of status output
     out["cooldown_remaining_sec"] = max(
         0, int(float(st.get("cooldown_until") or 0) - now)) \
         if st.get("phase") == "cooldown" else 0
@@ -240,10 +525,13 @@ def ratelimit_status():
 def ratelimit_reset():
     fd = _rl_lock()
     try:
-        _rl_save({"phase": "normal", "level": 0})
+        st = _rl_load(); q = _quota(st)
+        q["sent_in_window"] = 0
+        st.update({"phase": "normal", "level": 0})
+        _rl_save(st)  # pending content is kept, not dropped
     finally:
         os.close(fd)
-    print("ratelimit state reset to normal")
+    print("ratelimit state reset to normal (pending kept)")
     return 0
 
 def _account_candidates():
@@ -521,6 +809,7 @@ def send_text(acct, to_user_id, context_token, text, timeout=15):
         if resp.get("ret") not in (None, 0):
             log(f"send chunk {i + 1} rejected ret={resp.get('ret')}")
             return resp
+        quota_count(1)  # every bubble counts against the ~10 quota
     return resp
 
 # ---- Typing indicator (merged 2026-12-12) ----
@@ -840,6 +1129,11 @@ def serve():
                      "text": text, "processed": False}
             if media_paths:
                 entry["media_paths"] = media_paths
+            # A fresh inbound resets the ~10-send quota and clears
+            # any throttle cooldown; deferred proactive content is
+            # flushed merged (<=2 messages) right behind this
+            # message, before quota gets spent on new rounds.
+            pending_n = quota_on_inbound()
             quick = quick_reply(text)
             if quick:
                 try:
@@ -860,6 +1154,14 @@ def serve():
                 f.flush(); os.fsync(f.fileno())
             seen.add(mid)
             log(f"queued message id={mid} chars={len(text)} processed={entry['processed']}")
+            if pending_n:
+                def _flush(acct=acct, sender=sender,
+                           token=entry.get("context_token", "")):
+                    try:
+                        flush_pending(acct, sender, token, "inbound")
+                    except Exception as e:
+                        log(f"pending flush failed: {type(e).__name__}")
+                threading.Thread(target=_flush, daemon=True).start()
             if not entry["processed"]:
                 # Native "对方正在输入…" while Muse composes the reply;
                 # replaces the old canned ack (disabled by user rules).
@@ -944,7 +1246,7 @@ def send(mid, text, force=False):
     print(f"sent reply for id={mid} server_message_id={resp.get('message_id','')}")
     return 0
 
-def push(text, with_context=False):
+def push(text, with_context=False, priority="normal"):
     """Proactive message to the bound user.
 
     Send WITHOUT context_token by default: reusing one inbound
@@ -964,7 +1266,16 @@ def push(text, with_context=False):
     if err:
         print(f"{err}: refusing to send empty or flag-like text")
         return 1
-    _rl = rl_guard()
+    if len(text) > CHUNK_SIZE:
+        # Round rule: exactly 2 messages per round, all content
+        # fused into those two. A longer text would chunk into
+        # extra bubbles and burn quota, so refuse and let the
+        # caller fuse/shorten instead of bursting.
+        print(f"PROACTIVE_TOO_LONG chars={len(text)} max={CHUNK_SIZE}: "
+              f"fuse into the round's 2 messages, each <= {CHUNK_SIZE} chars")
+        return QUOTA_EXIT_TOO_LONG
+    _rl = proactive_gate(priority, {"kind": "text", "text": text,
+                                    "priority": priority})
     if _rl:
         return _rl
     acct = load_account()
@@ -991,6 +1302,7 @@ def push(text, with_context=False):
             "at": int(time.time())}})
     rl_record(resp)
     print(f"pushed server_message_id={resp.get('message_id','')}")
+    maybe_flush_pending(acct, entry["from_user_id"], token, "after-push")
     return 0
 
 # ---- Voice sending (added 2026-12-12, user asked Angel to send voice) ----
@@ -1315,7 +1627,10 @@ def send_media_item(acct, to_user_id, context_token, file_path, caption=""):
         "item_list": [item],
         "context_token": context_token or None,
     }}
-    return api_post(acct, "ilink/bot/sendmessage", body, timeout=30)
+    resp = api_post(acct, "ilink/bot/sendmessage", body, timeout=30)
+    if resp.get("ret") in (None, 0):
+        quota_count(1)
+    return resp
 
 def send_media(mid, file_path, caption="", force=False):
     if caption and validate_send_text(caption):
@@ -1352,8 +1667,10 @@ def send_media(mid, file_path, caption="", force=False):
           f"server_message_id={resp.get('message_id','')}")
     return 0
 
-def push_media(file_path, caption="", with_context=False):
-    _rl = rl_guard()
+def push_media(file_path, caption="", with_context=False, priority="normal"):
+    _rl = proactive_gate(priority, {"kind": "media", "file": file_path,
+                                    "text": caption,
+                                    "priority": priority})
     if _rl:
         return _rl
     acct = load_account()
@@ -1380,6 +1697,7 @@ def push_media(file_path, caption="", with_context=False):
         pass
     rl_record(resp)
     print(f"pushed media server_message_id={resp.get('message_id','')}")
+    maybe_flush_pending(acct, entry["from_user_id"], token, "after-push")
     return 0
 
 def synthesize_mp3(text):
@@ -1426,7 +1744,10 @@ def send_voice_item(acct, to_user_id, context_token, text):
         }}],
         "context_token": context_token or None,
     }}
-    return api_post(acct, "ilink/bot/sendmessage", body, timeout=15)
+    resp = api_post(acct, "ilink/bot/sendmessage", body, timeout=15)
+    if resp.get("ret") in (None, 0):
+        quota_count(1)
+    return resp
 
 def send_voice(mid, text):
     acct = load_account()
@@ -1446,8 +1767,9 @@ def send_voice(mid, text):
     print(f"sent voice reply for id={mid} server_message_id={resp.get('message_id','')}")
     return 0
 
-def push_voice(text, with_context=False):
-    _rl = rl_guard()
+def push_voice(text, with_context=False, priority="normal"):
+    _rl = proactive_gate(priority, {"kind": "voice", "text": text,
+                                    "priority": priority})
     if _rl:
         return _rl
     acct = load_account()
@@ -1468,6 +1790,7 @@ def push_voice(text, with_context=False):
         pass
     rl_record(resp)
     print(f"pushed voice server_message_id={resp.get('message_id','')}")
+    maybe_flush_pending(acct, entry["from_user_id"], token, "after-push")
     return 0
 
 def synthesize_mp3_file(text):
@@ -1511,10 +1834,14 @@ def send_voice_file_item(acct, to_user_id, context_token, text):
         }}],
         "context_token": context_token or None,
     }}
-    return api_post(acct, "ilink/bot/sendmessage", body, timeout=15)
+    resp = api_post(acct, "ilink/bot/sendmessage", body, timeout=15)
+    if resp.get("ret") in (None, 0):
+        quota_count(1)
+    return resp
 
-def push_voice_file(text, with_context=False):
-    _rl = rl_guard()
+def push_voice_file(text, with_context=False, priority="normal"):
+    _rl = proactive_gate(priority, {"kind": "voice_file", "text": text,
+                                    "priority": priority})
     if _rl:
         return _rl
     acct = load_account()
@@ -1535,6 +1862,7 @@ def push_voice_file(text, with_context=False):
         pass
     rl_record(resp)
     print(f"pushed voice file server_message_id={resp.get('message_id','')}")
+    maybe_flush_pending(acct, entry["from_user_id"], token, "after-push")
     return 0
 
 def _media_stats():
@@ -1663,6 +1991,9 @@ def status():
         "queue_unprocessed": sum(1 for e in entries if not e.get("processed")),
         "ratelimit_phase": _rl_load().get("phase", "normal"),
         "ratelimit_level": _rl_load().get("level", 0),
+        "quota_remaining": _quota_remaining(_rl_load()),
+        "quota_limit": QUOTA_LIMIT,
+        "pending_count": len(_rl_load().get("pending") or []),
     }, ensure_ascii=False, indent=1))
     return 0
 
@@ -1683,17 +2014,27 @@ if __name__ == "__main__":
     p = sub.add_parser("push"); p.add_argument("--text")
     p.add_argument("--with-context", action="store_true",
                    help="one-shot fallback: carry latest inbound context_token")
+    p.add_argument("--priority", choices=["low", "normal", "high"],
+                   default="normal",
+                   help="low=companion rounds (deferred first when quota "
+                        "is low), high=important notices (may use reserve)")
     p = sub.add_parser("send-voice"); p.add_argument("--id", required=True); p.add_argument("--text")
     p = sub.add_parser("push-voice"); p.add_argument("--text")
     p.add_argument("--with-context", action="store_true")
+    p.add_argument("--priority", choices=["low", "normal", "high"],
+                   default="normal")
     p = sub.add_parser("push-voice-file"); p.add_argument("--text")
     p.add_argument("--with-context", action="store_true")
+    p.add_argument("--priority", choices=["low", "normal", "high"],
+                   default="normal")
     p = sub.add_parser("send-media"); p.add_argument("--id", required=True)
     p.add_argument("--file", required=True); p.add_argument("--text", default="")
     p.add_argument("--force", action="store_true")
     p = sub.add_parser("push-media"); p.add_argument("--file", required=True)
     p.add_argument("--text", default="")
     p.add_argument("--with-context", action="store_true")
+    p.add_argument("--priority", choices=["low", "normal", "high"],
+                   default="normal")
     a = ap.parse_args()
     os.makedirs(BRIDGE_DIR, exist_ok=True)
     if a.cmd == "serve": sys.exit(serve())
@@ -1707,10 +2048,11 @@ if __name__ == "__main__":
         sys.exit(send_media(a.id, a.file, a.text or "", force=a.force))
     if a.cmd == "push-media":
         sys.exit(push_media(a.file, a.text or "",
-                            with_context=a.with_context))
+                            with_context=a.with_context,
+                            priority=a.priority))
     text = a.text if a.text is not None else sys.stdin.read()
-    if a.cmd == "push": sys.exit(push(text, with_context=a.with_context))
-    if a.cmd == "push-voice": sys.exit(push_voice(text, with_context=a.with_context))
-    if a.cmd == "push-voice-file": sys.exit(push_voice_file(text, with_context=a.with_context))
+    if a.cmd == "push": sys.exit(push(text, with_context=a.with_context, priority=a.priority))
+    if a.cmd == "push-voice": sys.exit(push_voice(text, with_context=a.with_context, priority=a.priority))
+    if a.cmd == "push-voice-file": sys.exit(push_voice_file(text, with_context=a.with_context, priority=a.priority))
     if a.cmd == "send-voice": sys.exit(send_voice(a.id, text))
     sys.exit(send(a.id, text, force=a.force))
