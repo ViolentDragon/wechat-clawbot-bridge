@@ -57,7 +57,7 @@
 
 ## 可靠性修复（2026-12-11）
 
-- **限流看门狗（2026-12-24）**：主动推送被限流（`ret=-2`）后自动进入冷却，状态存 `ratelimit.json`。首次冷却 2 小时，探活失败翻倍（4/8 小时，上限 12 小时）；冷却期内 `push`/`push-media`/`push-voice`/`push-voice-file` 本地跳过（退出码 4，打印 `RATELIMIT_COOLDOWN`），不碰 iLink，主动轮次 hook 整轮跳过。冷却结束只放一条探活推送，成功后进入 1 小时观察期（再隔一条），都成功才恢复正常节奏；失败延长冷却。回复用户消息（`send` 等）永不受限流守卫影响。`bridge.py ratelimit-status` 看状态，`ratelimit-reset` 手动清零；冷却只是信息项，不触发 watchdog 重启。
+- **限流看门狗（2026-12-24）**：主动推送被限流（`ret=-2`）后自动进入冷却，状态存 `ratelimit.json`。首次冷却 2 小时，探活失败翻倍（4/8 小时，上限 12 小时）；冷却期内 `push`/`push-media`/`push-voice`/`push-voice-file` 本地跳过（退出码 4，打印 `RATELIMIT_COOLDOWN`），不碰 iLink，主动轮次 hook 整轮跳过。冷却结束只放一条探活推送，成功后进入 1 小时观察期（再隔一条），都成功才恢复正常节奏；失败延长冷却。回复用户消息（`send` 等）永不受限流守卫影响。`bridge.py ratelimit-status` 看状态，`ratelimit-reset` 手动清零；冷却只是信息项，不触发 watchdog 重启。自动唤起：`scripts/hook-ratelimit-recovery.sh` 每 5 分钟查一次冷却状态，白天（10:00–22:59）冷却/观察期一到期就自动唤起探活、只试发一条，成功自动恢复全部主动轮次，失败自动延长冷却下次再试，全程无需用户操作。
 - 主动推送（`bridge.py push`）不再带 `context_token`：复用同一入站凭证约 9 次后会返回 `ret=-2 prepare failed` 被限流；不带凭证可连续发送。回复具体消息（`send`）仍带该消息的凭证。
 - 长轮询按服务器下发的 `longpolling_timeout_ms` 节奏（官方插件一致），客户端超时视为正常空轮询。
 - 消息先入队再推进 `get_updates_buf` 游标，崩溃重放不丢消息。
